@@ -97,6 +97,9 @@ linters:
       ignore-map-keys: true
       ignore-tests: true
     wrapcheck:
+      # Errors from this library carry their own context.
+      ignore-package-globs:
+        - github.com/tx0tx/retry/*
       # The defaults.
       ignore-sigs:
         - .Errorf(
