@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go:
+    uses: tx0tx/github/.github/workflows/go-ci.yaml@v2
+    with:
+      runs-on: ubicloud-standard-2
+
+  actionlint:
+    uses: tx0tx/github/.github/workflows/actionlint.yaml@v2
+    with:
+      runs-on: ubicloud-standard-2
+
+  commits:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: write # the sticky comment
+    uses: tx0tx/github/.github/workflows/conventional-commits.yaml@v2
+    with:
+      runs-on: ubicloud-standard-2
+
+  dependency-review:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      pull-requests: write # the summary comment
+    uses: tx0tx/github/.github/workflows/dependency-review.yaml@v2
+    with:
+      runs-on: ubicloud-standard-2
+      fail-on-severity: high
+
+  ci-gate:
+    name: ci-gate
+    if: always()
+    needs: [go, actionlint, commits, dependency-review]
+    runs-on: ubicloud-standard-2
+    timeout-minutes: 5
+    steps:
+      - name: Every job succeeded or was skipped
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key)=\(.value.result)"' <<<"$NEEDS"
+          jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<<"$NEEDS" >/dev/null

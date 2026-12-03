@@ -1,0 +1,71 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "include-component-in-tag": false,
+  "include-v-in-tag": true,
+  "bump-minor-pre-major": true,
+  "bump-patch-for-minor-pre-major": true,
+  "pull-request-title-pattern": "chore: release ${version}",
+  "changelog-sections": [
+    {
+      "type": "feat",
+      "section": "Features"
+    },
+    {
+      "type": "fix",
+      "section": "Bug Fixes"
+    },
+    {
+      "type": "perf",
+      "section": "Performance Improvements"
+    },
+    {
+      "type": "docs",
+      "section": "Documentation"
+    },
+    {
+      "type": "deps",
+      "section": "Dependencies"
+    },
+    {
+      "type": "chore",
+      "section": "Miscellaneous",
+      "hidden": true
+    },
+    {
+      "type": "ci",
+      "section": "CI",
+      "hidden": true
+    },
+    {
+      "type": "test",
+      "section": "Tests",
+      "hidden": true
+    }
+  ],
+  "packages": {
+    ".": {
+      "exclude-paths": [
+        "pkg/transport/grpc",
+        "pkg/transport/connect",
+        "pkg/observe/otel"
+      ]
+    },
+    "pkg/transport/grpc": {
+      "component": "pkg/transport/grpc",
+      "include-component-in-tag": true,
+      "tag-separator": "/"
+    },
+    "pkg/transport/connect": {
+      "component": "pkg/transport/connect",
+      "include-component-in-tag": true,
+      "tag-separator": "/"
+    },
+    "pkg/observe/otel": {
+      "component": "pkg/observe/otel",
+      "include-component-in-tag": true,
+      "tag-separator": "/"
+    }
+  },
+  "release-type": "go",
+  "initial-version": "0.5.0"
+}

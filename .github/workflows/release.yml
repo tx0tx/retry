@@ -1,0 +1,35 @@
+name: release
+
+on:
+  pull_request:
+    paths:
+      - release-please-config.json
+      - .release-please-manifest.json
+      - .github/workflows/release.yml
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  release:
+    permissions:
+      contents: write # release-please pushes the release branch and tags
+      pull-requests: write # the release PR
+    uses: tx0tx/github/.github/workflows/release-please.yaml@v2
+    with:
+      runs-on: ubicloud-standard-2
+      preset: go
+      # Manifest mode, one package per Go module. The adapter modules are listed before their go.mod files exist;
+      # they tag as pkg/<path>/vX.Y.Z (the Go submodule tag form) and the root package excludes their paths.
+      # Every module starts at 0.5.0.
+      config-overrides: '{"include-component-in-tag":false,"initial-version":"0.5.0","packages":{".":{"exclude-paths":["pkg/transport/grpc","pkg/transport/connect","pkg/observe/otel"]},"pkg/transport/grpc":{"component":"pkg/transport/grpc","include-component-in-tag":true,"tag-separator":"/"},"pkg/transport/connect":{"component":"pkg/transport/connect","include-component-in-tag":true,"tag-separator":"/"},"pkg/observe/otel":{"component":"pkg/observe/otel","include-component-in-tag":true,"tag-separator":"/"}}}'
+      check-commits: false # ci.yml's commits job checks them
+      app-client-id: ${{ vars.APP_CLIENT_ID }}
+    secrets:
+      app-private-key: ${{ secrets.APP_PRIVATE_KEY }}

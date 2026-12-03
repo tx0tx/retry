@@ -1,0 +1,31 @@
+name: nightly
+
+# The checks too slow or too random for every pull request: the full race
+# suite in shuffled order with the test cache off, then every fuzz target, plus
+# a vulnerability scan for advisories published since the last release. It is
+# the shared go-ci workflow (tx0tx/github, release train @v2).
+
+on:
+  schedule:
+    - cron: 41 3 * * 1-5
+  workflow_dispatch:
+    inputs:
+      fuzz_time:
+        description: Time per fuzz target (Go duration)
+        default: 2m
+
+permissions:
+  contents: read
+
+jobs:
+  nightly:
+    name: shuffled tests and fuzzing
+    permissions:
+      contents: read
+    uses: tx0tx/github/.github/workflows/go-ci.yaml@v2
+    with:
+      runs-on: ubicloud-standard-2
+      lint: false # ci.yml lints on every pull request
+      coverage: false
+      go-test-flags: -shuffle=on -count=1
+      fuzz-time: ${{ inputs.fuzz_time || '2m' }}
