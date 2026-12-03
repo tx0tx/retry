@@ -1,4 +1,4 @@
-// Package grpcretry runs gRPC client calls through a resilience pipeline with client interceptors.
+// Package retrygrpc runs gRPC client calls through a retry.Policy with client interceptors.
 //
 // Classification follows the gRPC retry design (gRFC A6):
 //   - Only status codes in the retryable set are repeated; the default set is UNAVAILABLE, the code a server
@@ -122,7 +122,7 @@ func (a *advised) Error() string               { return a.err.Error() }
 func (a *advised) Unwrap() error               { return a.err }
 func (a *advised) RetryAdvice() failure.Advice { return a.adv }
 
-// judge turns the outcome of one attempt into the error the pipeline sees.
+// judge turns the outcome of one attempt into the error the policy sees.
 func (cfg config) judge(ctx context.Context, err error, trailer metadata.MD) error {
 	if err == nil {
 		return nil

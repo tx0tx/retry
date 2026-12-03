@@ -1,6 +1,7 @@
-// Package sqlretry runs database/sql transactions through a resilience pipeline, repeating the whole
-// transaction when the database aborts it for a reason that a retry resolves: a serialization failure
-// (SQLSTATE 40001) or a deadlock (40P01).
+// Package retrysql runs database/sql transactions through a retry.Policy, repeating the whole transaction
+// when the database aborts it for a reason that a retry resolves: a serialization failure (SQLSTATE 40001)
+// or a deadlock (40P01). Every other error, a unique violation or a failed commit with an unknown outcome
+// included, is returned at once: it is not worth repeating.
 //
 // The package does not import a driver. It finds the SQLSTATE through the optional method
 //

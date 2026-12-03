@@ -1,4 +1,4 @@
-// Package otelretry reports resilience events to OpenTelemetry: counters and a histogram through the metrics
+// Package retryotel reports the events of a retry.Policy to OpenTelemetry: counters and a histogram through the metrics
 // API, and span events on the span that is active in the call's context.
 //
 // The core library never imports OpenTelemetry; the observer gets the call's context with every event, so

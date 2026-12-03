@@ -14,9 +14,8 @@ import (
 	"github.com/tx0tx/retry/pkg/retryconnect"
 )
 
-func policy(opts ...retry.Option) *retry.Policy {
-	opts = append([]retry.Option{retry.Backoff(10*time.Millisecond, 10*time.Millisecond), retry.NoBudget()}, opts...)
-	return retry.New(opts...)
+func policy() *retry.Policy {
+	return retry.New(retry.Backoff(10*time.Millisecond, 10*time.Millisecond), retry.NoBudget())
 }
 
 // outcome is what one scripted call returns: an error, or messages followed by an error.

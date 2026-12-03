@@ -30,8 +30,10 @@ func TestNoActiveSpanIsFine(t *testing.T) {
 
 func TestEveryEventKindIsAccepted(t *testing.T) {
 	o, reader := newTestObserver(t)
-	for _, k := range []string{"attempt_start", "attempt_end", "retry_scheduled", "gave_up", "budget_denied",
-		"breaker_transition", "hedge_launched", "hedge_won", "rejected", "nested_skipped", "from_the_future"} {
+	for _, k := range []string{
+		"attempt_start", "attempt_end", "retry_scheduled", "gave_up", "budget_denied",
+		"breaker_transition", "hedge_launched", "hedge_won", "rejected", "nested_skipped", "from_the_future",
+	} {
 		o.observe(t.Context(), retry.Event{Kind: k, Stage: "x", Err: errors.New("boom"), To: "half-open"})
 	}
 	var rm metricdata.ResourceMetrics

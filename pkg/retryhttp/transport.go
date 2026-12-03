@@ -1,6 +1,6 @@
-// Package httpretry runs net/http client requests through a resilience pipeline. Transport is an
-// http.RoundTripper: install it as the Transport of an http.Client and every request gets the pipeline's
-// retries, budget and breaker.
+// Package retryhttp runs net/http client requests through a retry.Policy. Transport returns an
+// http.RoundTripper: install it as the Transport of an http.Client and every request gets the policy's
+// retries, budget, breaker and bulkhead.
 //
 // Safety rules, because repeating a request is not free:
 //   - GET, HEAD, OPTIONS, TRACE, PUT and DELETE may be repeated; POST, PATCH and other methods only with an

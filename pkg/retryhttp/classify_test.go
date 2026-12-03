@@ -1,15 +1,14 @@
 package retryhttp
 
 import (
+	"context"
+	"errors"
 	"math"
 	"net/http"
 	"strconv"
 	"testing"
-	"time"
-
-	"context"
-	"errors"
 	"testing/synctest"
+	"time"
 
 	"github.com/tx0tx/retry/pkg/retry"
 )

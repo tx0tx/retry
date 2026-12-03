@@ -11,9 +11,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/tx0tx/retry/internal/randx"
 	"github.com/tx0tx/retry/internal/breaker"
 	"github.com/tx0tx/retry/internal/failure"
+	"github.com/tx0tx/retry/internal/randx"
 	"github.com/tx0tx/retry/internal/resilience"
 )
 

@@ -1,5 +1,5 @@
-// Package connectretry runs Connect (connectrpc.com/connect/v2) client calls through a resilience pipeline
-// with a connect.ClientInterceptor.
+// Package retryconnect runs Connect (connectrpc.com/connect/v2) client calls through a retry.Policy with a
+// connect.ClientInterceptor.
 //
 // A Connect client interceptor wraps the opening of a stream, not the whole call, so to repeat a call the
 // interceptor returns a stream of its own. It holds the single request message back until the response is
@@ -227,7 +227,7 @@ func (a *advised) Error() string               { return a.err.Error() }
 func (a *advised) Unwrap() error               { return a.err }
 func (a *advised) RetryAdvice() failure.Advice { return a.adv }
 
-// judge turns the outcome of one attempt into the error the pipeline sees.
+// judge turns the outcome of one attempt into the error the policy sees.
 func (cfg *config) judge(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		// The attempt's context ended: a per-attempt timeout may be repeated, anything else is the caller giving up.
