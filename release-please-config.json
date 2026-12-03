@@ -45,23 +45,23 @@
   "packages": {
     ".": {
       "exclude-paths": [
-        "pkg/transport/grpc",
-        "pkg/transport/connect",
-        "pkg/observe/otel"
+        "pkg/retrygrpc",
+        "pkg/retryconnect",
+        "pkg/retryotel"
       ]
     },
-    "pkg/transport/grpc": {
-      "component": "pkg/transport/grpc",
+    "pkg/retrygrpc": {
+      "component": "pkg/retrygrpc",
       "include-component-in-tag": true,
       "tag-separator": "/"
     },
-    "pkg/transport/connect": {
-      "component": "pkg/transport/connect",
+    "pkg/retryconnect": {
+      "component": "pkg/retryconnect",
       "include-component-in-tag": true,
       "tag-separator": "/"
     },
-    "pkg/observe/otel": {
-      "component": "pkg/observe/otel",
+    "pkg/retryotel": {
+      "component": "pkg/retryotel",
       "include-component-in-tag": true,
       "tag-separator": "/"
     }
