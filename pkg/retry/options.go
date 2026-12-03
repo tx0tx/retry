@@ -90,6 +90,11 @@ func Backoff(base, ceiling time.Duration) Option {
 	}
 }
 
+// NoBackoff retries at once, with no wait between attempts. Use it in tests and for retries that stay inside
+// the process, where there is nothing to give time to recover. Backoff itself still rejects a zero base, so
+// a zero cannot sneak in by accident.
+func NoBackoff() Option { return func(c *config) { c.backoff = backoff.Constant(0) } }
+
 // Timeout bounds each attempt: its context ends after d, and an attempt that ran out of time is retried like
 // any other failure. It bounds one attempt, not the whole call; bound that with the context you pass to Do or
 // Run. The default is no per-attempt timeout.
