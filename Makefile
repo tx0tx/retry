@@ -6,12 +6,13 @@ GOLANGCI_LINT         ?= $(LOCALBIN)/golangci-lint
 GOLANGCI_LINT_VERSION ?= v2.15.0
 FUZZTIME              ?= 10s
 BENCHTIME             ?= 1s
+BENCHCOUNT            ?= 5
 # The root module plus the adapter modules that carry third-party dependencies (go.work ties them together
 # for local development; consumers never need it). Keep in step with release-please-config.json.
 ADAPTER_MODULES       := pkg/retrygrpc pkg/retryconnect pkg/retryotel
 MODULES               := . $(ADAPTER_MODULES)
 
-.PHONY: help test lint lint-fix fuzz bench check-deps check-modules check-sleep ci tools
+.PHONY: help test lint lint-fix fuzz bench bench-compare check-deps check-modules check-sleep ci tools
 
 help: ## List targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "%-18s %s\n", $$1, $$2}'
@@ -35,6 +36,12 @@ fuzz: ## Run every fuzz target for FUZZTIME (default 10s) each, in every module
 
 bench: ## Run benchmarks with allocation counts, in every module
 	@set -e; for m in $(MODULES); do (cd $$m && go test -run='^$$' -bench=. -benchmem -benchtime=$(BENCHTIME) ./...); done
+
+# bench/ is a separate module (not in MODULES, and not matched by ./... of the root), so the libraries it compares
+# against never reach the root's go.mod or check-deps.
+bench-compare: ## Compare with backoff, failsafe-go and gobreaker: bench/ tests, then its benchmarks (BENCHCOUNT runs each)
+	@cd bench && go test -race -count=1 ./... && go test -count=1 -run='^TestRetryAmplification' -v . \
+		&& go test -run='^$$' -bench=. -benchmem -benchtime=$(BENCHTIME) -count=$(BENCHCOUNT) .
 
 check-deps: ## C7: the root module requires nothing and imports only the standard library
 	@! grep -q '^require' go.mod || { echo "go.mod must have no require"; exit 1; }
