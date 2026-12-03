@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Op is one unit of work. It receives the attempt's context and attempt metadata by value (no
@@ -58,6 +59,7 @@ type Attempt struct {
 	Prev   error // error of the previous attempt, nil on the first
 
 	nested bool
+	began  time.Duration
 	obs    *observerGuard
 	call   caller
 }
@@ -67,6 +69,10 @@ type Attempt struct {
 type caller interface {
 	call(ctx context.Context, a Attempt) error
 }
+
+// Began is the Mono reading taken when the call entered the pipeline. A stage that handles the first attempt
+// may use it instead of reading the clock again: the stages above it take nanoseconds, not a wait.
+func (a Attempt) Began() time.Duration { return a.began }
 
 // Nested reports whether a stage that multiplies attempts is already running above this one.
 func (a Attempt) Nested() bool { return a.nested }

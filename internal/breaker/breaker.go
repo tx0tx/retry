@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tx0tx/retry/internal/backoff"
@@ -68,6 +69,15 @@ type Stage struct {
 	name       string
 	cfg        config
 	classifier failure.Classifier
+
+	// adm is the lock-free admission word, republished under mu after every step: the machine's generation in
+	// the upper bits and, in bit 0, whether a call arriving now is admitted without touching the machine (it is
+	// closed and no ramp is configured). A stale read only makes a call run in the generation it was admitted
+	// in, which the machine already ignores once the state has moved on.
+	adm atomic.Uint64
+	// rejectUntil is, while the breaker is open, the monotonic time (resilience.Mono) before which every call
+	// is rejected; zero otherwise. Reading it spares the lock on the rejection path.
+	rejectUntil atomic.Int64
 
 	mu sync.Mutex
 	m  *machine
@@ -140,6 +150,7 @@ func New(opts ...Option) (*Stage, error) {
 	}
 	s.cfg.openBackoff = backoff.Exponential(s.cfg.openBase, 2).Cap(maxOpenFactor * s.cfg.openBase)
 	s.m = newMachine(&s.cfg, randx.Int64N)
+	s.publish()
 	return s, nil
 }
 
@@ -230,37 +241,71 @@ func (s *Stage) Wrap(next resilience.Op) resilience.Op {
 	return func(ctx context.Context, a resilience.Attempt) error { return s.run(ctx, a, next) }
 }
 
+// publish refreshes the lock-free words from the machine. The caller holds mu.
+func (s *Stage) publish() {
+	m := s.m
+	v := m.gen << 1
+	if m.state == Closed && s.cfg.ramp == 0 {
+		v |= 1
+	}
+	s.adm.Store(v)
+	if m.state == Open {
+		s.rejectUntil.Store(int64(m.openUntil.Sub(resilience.At(0))))
+	} else {
+		s.rejectUntil.Store(0)
+	}
+}
+
 // run is one call through the stage. Nothing here allocates.
 func (s *Stage) run(ctx context.Context, a resilience.Attempt, next resilience.Op) error {
-	start := time.Now()
-	s.mu.Lock()
-	act := s.m.step(start, event{kind: evAdmit})
-	s.mu.Unlock()
-	s.transitioned(ctx, a, act)
-	if !act.admit {
-		a.Emit(ctx, resilience.Event{Kind: resilience.Rejected, Stage: s.name, Err: ErrOpen})
-		return ErrOpen
+	t0 := a.Began() // the first attempt starts when the call did: no second clock read
+	if t0 == 0 || a.Retry != 0 || a.Hedged {
+		t0 = resilience.Mono()
+	}
+	var gen uint64
+	if v := s.adm.Load(); v&1 != 0 {
+		gen = v >> 1 // closed, no ramp: admitting changes nothing in the machine
+	} else {
+		if until := s.rejectUntil.Load(); until != 0 && int64(t0) < until {
+			a.Emit(ctx, resilience.Event{Kind: resilience.Rejected, Stage: s.name, Err: ErrOpen})
+			return ErrOpen
+		}
+		s.mu.Lock()
+		act := s.m.step(resilience.At(t0), event{kind: evAdmit})
+		if act.moved {
+			s.publish()
+		}
+		s.mu.Unlock()
+		s.transitioned(ctx, a, act)
+		if !act.admit {
+			a.Emit(ctx, resilience.Event{Kind: resilience.Rejected, Stage: s.name, Err: ErrOpen})
+			return ErrOpen
+		}
+		gen = act.gen
 	}
 	reported := false
 	defer func() {
 		if !reported { // next panicked: release a probe slot without counting
-			s.finish(ctx, a, act.gen, ignored, false, time.Now())
+			s.finish(ctx, a, gen, ignored, false, resilience.Mono())
 		}
 	}()
 	err := next(ctx, a)
 	reported = true
 	o := s.judge(ctx, err)
-	end := start
+	t1 := t0
 	if o != success || s.cfg.slowAfter > 0 {
-		end = time.Now() // a success without slow-call tracking is counted at admission time: one clock read saved
+		t1 = resilience.Mono() // a success without slow-call tracking is counted at admission time: one clock read saved
 	}
-	s.finish(ctx, a, act.gen, o, s.cfg.slowAfter > 0 && end.Sub(start) >= s.cfg.slowAfter, end)
+	s.finish(ctx, a, gen, o, s.cfg.slowAfter > 0 && t1-t0 >= s.cfg.slowAfter, t1)
 	return err
 }
 
-func (s *Stage) finish(ctx context.Context, a resilience.Attempt, gen uint64, o outcome, slow bool, now time.Time) {
+func (s *Stage) finish(ctx context.Context, a resilience.Attempt, gen uint64, o outcome, slow bool, now time.Duration) {
 	s.mu.Lock()
-	act := s.m.step(now, event{kind: evDone, gen: gen, outcome: o, slow: slow})
+	act := s.m.step(resilience.At(now), event{kind: evDone, gen: gen, outcome: o, slow: slow})
+	if act.moved {
+		s.publish()
+	}
 	s.mu.Unlock()
 	s.transitioned(ctx, a, act)
 }

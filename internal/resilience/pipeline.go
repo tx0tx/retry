@@ -114,7 +114,7 @@ func multipliesAfter(stages []Stage) bool {
 }
 
 func (p *Pipeline) start(c caller) Attempt {
-	return Attempt{Number: 1, obs: p.obs, call: c}
+	return Attempt{Number: 1, obs: p.obs, call: c, began: Mono()}
 }
 
 // Run calls fn through the stages. fn must not be nil. It is the non-generic form, usable behind an interface
