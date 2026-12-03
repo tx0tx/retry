@@ -1,0 +1,12 @@
+go 1.27.0
+
+toolchain go1.27.4
+
+use (
+	.
+	./pkg/observe/otel
+	./pkg/transport/connect
+	./pkg/transport/grpc
+)
+
+replace github.com/tx0tx/retry v0.5.0 => ./
