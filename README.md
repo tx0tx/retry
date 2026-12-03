@@ -2,8 +2,8 @@
 
 [![ci](https://github.com/tx0tx/retry/actions/workflows/ci.yml/badge.svg)](https://github.com/tx0tx/retry/actions/workflows/ci.yml)
 
-Composable resilience for Go: retry with backoff and jitter, a retry budget, and (soon) circuit breaking,
-bulkheads and hedging, built as a pipeline of stages. The core module imports only the standard library and
+Composable resilience for Go: retry with backoff and jitter, a retry budget, circuit breaking, bulkheads with
+load shedding and hedging, built as a pipeline of stages. The core module imports only the standard library and
 requires Go 1.27.
 
 This is v0.5.0, a ground-up redesign. Versions v0.2.2 to v0.4.0 are retracted.
@@ -54,6 +54,9 @@ if x, ok := errors.AsType[*retry.Exhausted](err); ok {
 | `pkg/retry` | retry stage and the `Exhausted` error |
 | `pkg/backoff` | backoff strategies and jitter |
 | `pkg/budget` | retry budgets |
+| `pkg/breaker` | circuit breaker: jittered open period, exact half-open probing, optional ramp |
+| `pkg/bulkhead` | concurrency limit with a bounded FIFO queue and load shedding (`ErrFull`) |
+| `pkg/hedge` | hedging, capped at 3 attempts; requires a budget and `Idempotent()`; cancels losers |
 | `pkg/failure` | error classification and advice |
 | `pkg/observe/slog` | `log/slog` observer (package `slogretry`) |
 
