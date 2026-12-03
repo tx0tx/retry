@@ -189,6 +189,17 @@ adapter at the edge (HTTP, gRPC) and not the code above it.
 An attempt's context is canceled when the attempt returns. With `retry.Timeout`, read what you need from a
 response inside the operation.
 
+## Compared with
+
+Measured against `cenkalti/backoff` v5, `failsafe-go` and `sony/gobreaker` v2 in the separate [bench module](bench/README.md)
+(`make bench-compare`; Go 1.27.4, Apple M3 Pro):
+
+- Success on the first attempt: 61 ns and no allocation, against 74 ns (backoff) and 204 ns (failsafe-go).
+- Two failures then success: 453 ns and 2 allocations, against 751 ns and 10 (backoff) and 901 ns and 26 (failsafe-go).
+- In a 1000-caller outage, a plain retry sends 3000 attempts in every library; the default budget holds `tx0tx/retry` to about 1100.
+- Not better: `gobreaker`'s breaker is faster on its own (104 against 144 ns closed, 51 against 193 ns rejecting), and a retry plus a breaker lets through the same load in all three libraries.
+- Retry-After, "gave up" against the last error, and retry plus breaker take fewer lines here; the bench README has the code side by side.
+
 ## API reference
 
 The full reference, with an example for each function, is on
