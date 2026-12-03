@@ -178,7 +178,7 @@ func TestAfterSetsAFloorOnTheWait(t *testing.T) {
 
 func TestTheBudgetStopsRetriesAndTheNoBudgetOptionRemovesIt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		run := func(api *retry.Policy) (denied bool) {
+		run := func(api *retry.Policy) bool {
 			for range 40 {
 				fn, _ := failTimes(100, errBoom)
 				if _, err := retry.DoWith(t.Context(), api, fn); errors.Is(err, retry.ErrBudget) {

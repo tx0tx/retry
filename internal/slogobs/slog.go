@@ -1,4 +1,4 @@
-// Package slogretry logs resilience events with log/slog. A call that succeeds on its first attempt logs
+// Package slogobs logs resilience events with log/slog. A call that succeeds on its first attempt logs
 // nothing.
 package slogobs
 

@@ -2,6 +2,7 @@ package retry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/tx0tx/retry/internal/breaker"
@@ -44,7 +45,7 @@ func build(opts []Option) (*Policy, error) {
 	var c config
 	for _, o := range opts {
 		if o == nil {
-			c.fail("nil Option")
+			c.failf("nil Option")
 			break
 		}
 		o(&c)
@@ -78,19 +79,9 @@ func (c *config) stages() ([]resilience.Stage, error) {
 	if cls == nil {
 		cls = classify
 	}
-	name := func(kind string) string {
-		if c.name == "" {
-			return kind
-		}
-		return c.name + "." + kind
-	}
 	if c.hedgeSet && !c.idemp {
 		return nil, errNeedIdempotent
 	}
-	if c.ratio == 0 {
-		c.ratio = defaultBudgetRatio
-	}
-
 	rs, err := newStage(&config{
 		name: c.name, attempts: c.attempts, backoff: c.backoff, classifier: cls, budget: c.budget,
 		maxElapsed: c.maxElapsed, maxHinted: c.maxHinted, nested: c.nested,
@@ -99,47 +90,85 @@ func (c *config) stages() ([]resilience.Stage, error) {
 		return nil, fmt.Errorf("%w", err)
 	}
 	stages := []resilience.Stage{rs}
-
-	if c.hedgeSet {
-		hb, err := budget.Ratio(c.ratio, defaultBudgetBurst)
-		if err != nil {
-			return nil, fmt.Errorf("retry.Hedge: %w", err)
+	for _, build := range []func(failure.Classifier) (resilience.Stage, error){c.hedgeStage, c.timeoutStage, c.breakerStage, c.bulkheadStage} {
+		st, buildErr := build(cls)
+		if buildErr != nil {
+			return nil, buildErr
 		}
-		hs, err := hedge.New(hedge.Fixed(c.hedge), hedge.WithName(name("hedge")), hedge.WithBudget(hb),
-			hedge.Idempotent(), hedge.WithClassifier(cls))
-		if err != nil {
-			return nil, fmt.Errorf("retry.Hedge: %w", err)
+		if st != nil {
+			stages = append(stages, st)
 		}
-		stages = append(stages, hs)
-	}
-	if c.timeout > 0 {
-		ts, err := resilience.AttemptTimeout(c.timeout)
-		if err != nil {
-			return nil, fmt.Errorf("retry.Timeout: %w", err)
-		}
-		stages = append(stages, ts)
-	}
-	if c.breaker != nil {
-		opts := append([]breaker.Option{breaker.WithName(name("breaker")), breaker.WithClassifier(cls)}, c.breaker.opts...)
-		bs, err := breaker.New(opts...)
-		if err != nil {
-			return nil, fmt.Errorf("retry.Breaker: %w", err)
-		}
-		stages = append(stages, bs)
-	}
-	if c.bulkhead != nil {
-		opts := append([]bulkhead.Option{bulkhead.WithName(name("bulkhead"))}, c.bulkhead.opts...)
-		bs, err := bulkhead.New(c.bulkhead.limit, opts...)
-		if err != nil {
-			return nil, fmt.Errorf("retry.Bulkhead: %w", err)
-		}
-		stages = append(stages, bs)
 	}
 	return stages, nil
 }
 
+// stageName is the stage name for kind: the policy's Name and the kind, or the kind alone.
+func (c *config) stageName(kind string) string {
+	if c.name == "" {
+		return kind
+	}
+	return c.name + "." + kind
+}
+
+// The stage builders return a nil stage when their option was not given.
+
+func (c *config) hedgeStage(cls failure.Classifier) (resilience.Stage, error) {
+	if !c.hedgeSet {
+		return nil, nil //nolint:nilnil // no stage is not an error
+	}
+	ratio := c.ratio
+	if ratio == 0 {
+		ratio = defaultBudgetRatio
+	}
+	hb, err := budget.Ratio(ratio, defaultBudgetBurst)
+	if err != nil {
+		return nil, fmt.Errorf("retry.Hedge: %w", err)
+	}
+	hs, err := hedge.New(hedge.Fixed(c.hedge), hedge.WithName(c.stageName("hedge")), hedge.WithBudget(hb),
+		hedge.Idempotent(), hedge.WithClassifier(cls))
+	if err != nil {
+		return nil, fmt.Errorf("retry.Hedge: %w", err)
+	}
+	return hs, nil
+}
+
+func (c *config) timeoutStage(failure.Classifier) (resilience.Stage, error) {
+	if c.timeout == 0 {
+		return nil, nil //nolint:nilnil // no stage is not an error
+	}
+	ts, err := resilience.AttemptTimeout(c.timeout)
+	if err != nil {
+		return nil, fmt.Errorf("retry.Timeout: %w", err)
+	}
+	return ts, nil
+}
+
+func (c *config) breakerStage(cls failure.Classifier) (resilience.Stage, error) {
+	if c.breaker == nil {
+		return nil, nil //nolint:nilnil // no stage is not an error
+	}
+	opts := append([]breaker.Option{breaker.WithName(c.stageName("breaker")), breaker.WithClassifier(cls)}, c.breaker.opts...)
+	bs, err := breaker.New(opts...)
+	if err != nil {
+		return nil, fmt.Errorf("retry.Breaker: %w", err)
+	}
+	return bs, nil
+}
+
+func (c *config) bulkheadStage(failure.Classifier) (resilience.Stage, error) {
+	if c.bulkhead == nil {
+		return nil, nil //nolint:nilnil // no stage is not an error
+	}
+	opts := append([]bulkhead.Option{bulkhead.WithName(c.stageName("bulkhead"))}, c.bulkhead.opts...)
+	bs, err := bulkhead.New(c.bulkhead.limit, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("retry.Bulkhead: %w", err)
+	}
+	return bs, nil
+}
+
 // errNeedIdempotent is the message of a Hedge without Idempotent.
-var errNeedIdempotent = fmt.Errorf("retry.Hedge: the operation runs twice at once; declare that this is safe with retry.Idempotent()") //nolint:err113,perfsprint // a message for a panic
+var errNeedIdempotent = errors.New("retry.Hedge: the operation runs twice at once; declare that this is safe with retry.Idempotent()")
 
 // retryAll accepts every error; the marks of Permanent and After are applied by failure.FromPredicate.
 func retryAll(error) bool { return true }

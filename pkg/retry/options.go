@@ -51,7 +51,7 @@ type config struct {
 	err error // the first invalid option
 }
 
-func (c *config) fail(format string, args ...any) {
+func (c *config) failf(format string, args ...any) {
 	if c.err == nil {
 		c.err = fmt.Errorf(format, args...) //nolint:err113 // a message for a panic, built from the option's arguments
 	}
@@ -70,7 +70,7 @@ func Name(name string) Option { return func(c *config) { c.name = name } }
 func Attempts(n int) Option {
 	return func(c *config) {
 		if n < 1 || n > hardMaxAttempts {
-			c.fail("retry.Attempts: must be in [1, %d], got %d", hardMaxAttempts, n)
+			c.failf("retry.Attempts: must be in [1, %d], got %d", hardMaxAttempts, n)
 			return
 		}
 		c.attempts = n
@@ -83,7 +83,7 @@ func Attempts(n int) Option {
 func Backoff(base, ceiling time.Duration) Option {
 	return func(c *config) {
 		if base <= 0 || ceiling < base {
-			c.fail("retry.Backoff: need 0 < base <= max, got base %v and max %v", base, ceiling)
+			c.failf("retry.Backoff: need 0 < base <= max, got base %v and max %v", base, ceiling)
 			return
 		}
 		c.backoff = backoff.Exponential(base, 2).Cap(ceiling).FullJitter()
@@ -98,7 +98,7 @@ func Backoff(base, ceiling time.Duration) Option {
 func Timeout(d time.Duration) Option {
 	return func(c *config) {
 		if d <= 0 {
-			c.fail("retry.Timeout: must be positive, got %v", d)
+			c.failf("retry.Timeout: must be positive, got %v", d)
 			return
 		}
 		c.timeout = d
@@ -114,7 +114,7 @@ func Budget(ratio float64) Option {
 	return func(c *config) {
 		b, err := budget.Ratio(ratio, defaultBudgetBurst)
 		if err != nil {
-			c.fail("retry.Budget: %v", err)
+			c.failf("retry.Budget: %v", err)
 			return
 		}
 		c.budget, c.ratio = b, ratio
@@ -132,7 +132,7 @@ func NoBudget() Option { return func(c *config) { c.budget = budget.Unlimited() 
 func If(fn func(err error) bool) Option {
 	return func(c *config) {
 		if fn == nil {
-			c.fail("retry.If: nil func")
+			c.failf("retry.If: nil func")
 			return
 		}
 		c.classifier = failure.FromPredicate(fn)
@@ -153,7 +153,7 @@ func Idempotent() Option { return func(c *config) { c.idemp = true } }
 func Hedge(after time.Duration) Option {
 	return func(c *config) {
 		if after <= 0 {
-			c.fail("retry.Hedge: delay must be positive, got %v", after)
+			c.failf("retry.Hedge: delay must be positive, got %v", after)
 			return
 		}
 		c.hedge, c.hedgeSet = after, true
@@ -169,7 +169,7 @@ func AllowStacking() Option { return func(c *config) { c.stacking = true } }
 func OnRetry(fn func(Event)) Option {
 	return func(c *config) {
 		if fn == nil {
-			c.fail("retry.OnRetry: nil func")
+			c.failf("retry.OnRetry: nil func")
 			return
 		}
 		c.observers = append(c.observers, observerFunc(func(_ context.Context, e resilience.Event) {
@@ -192,7 +192,7 @@ func Slog(logger *slog.Logger) Option {
 func Observe(fn func(context.Context, Event)) Option {
 	return func(c *config) {
 		if fn == nil {
-			c.fail("retry.Observe: nil func")
+			c.failf("retry.Observe: nil func")
 			return
 		}
 		c.observers = append(c.observers, observerFunc(func(ctx context.Context, e resilience.Event) { fn(ctx, newEvent(e)) }))
@@ -226,7 +226,7 @@ func Breaker(opts ...BreakerOption) Option {
 		var bo []breaker.Option
 		for _, o := range opts {
 			if o == nil {
-				c.fail("retry.Breaker: nil BreakerOption")
+				c.failf("retry.Breaker: nil BreakerOption")
 				return
 			}
 			o(&bo)
@@ -268,7 +268,7 @@ func Bulkhead(limit int, opts ...BulkheadOption) Option {
 		var bo []bulkhead.Option
 		for _, o := range opts {
 			if o == nil {
-				c.fail("retry.Bulkhead: nil BulkheadOption")
+				c.failf("retry.Bulkhead: nil BulkheadOption")
 				return
 			}
 			o(&bo)
