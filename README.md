@@ -194,10 +194,10 @@ response inside the operation.
 Measured against `cenkalti/backoff` v5, `failsafe-go` and `sony/gobreaker` v2 in the separate [bench module](bench/README.md)
 (`make bench-compare`; Go 1.27.4, Apple M3 Pro):
 
-- Success on the first attempt: 61 ns and no allocation, against 74 ns (backoff) and 204 ns (failsafe-go).
-- Two failures then success: 453 ns and 2 allocations, against 751 ns and 10 (backoff) and 901 ns and 26 (failsafe-go).
+- Success on the first attempt: 40 ns and no allocation, against 83 ns (backoff) and 286 ns (failsafe-go).
+- Two failures then success, no backoff: 148 ns and no allocation, against 1001 ns and 10 (backoff) and 993 ns and 26 (failsafe-go).
 - In a 1000-caller outage, a plain retry sends 3000 attempts in every library; the default budget holds `tx0tx/retry` to about 1100.
-- Not better: `gobreaker`'s breaker is faster on its own (104 against 144 ns closed, 51 against 193 ns rejecting), and a retry plus a breaker lets through the same load in all three libraries.
+- Breaker alone: closed 84 ns against `gobreaker`'s 105, parallel 219 against 340, no allocation anywhere. Not better: rejecting an open call is 61 ns against `gobreaker`'s 55, and a retry plus a breaker lets through the same load in all three libraries.
 - Retry-After, "gave up" against the last error, and retry plus breaker take fewer lines here; the bench README has the code side by side.
 
 ## API reference

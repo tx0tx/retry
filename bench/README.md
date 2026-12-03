@@ -24,27 +24,30 @@ uses `b.RunParallel`, which `b.Loop` has no form of). "n/a" means the library ha
 
 | Scenario | tx0tx/retry | cenkalti/backoff | failsafe-go | sony/gobreaker |
 | --- | --- | --- | --- | --- |
-| a. success on the first attempt | **61 ns, 0 allocs** | 74 ns, 3 allocs | 204 ns, 14 allocs | n/a |
-| b. 2 failures, then success, no backoff | **453 ns, 2 allocs** | 751 ns, 10 allocs | 901 ns, 26 allocs | n/a |
-| c. breaker closed, hot path | 144 ns, 0 allocs | n/a | 344 ns, 14 allocs | **104 ns, 0 allocs** |
-| d. breaker open, rejection | 193 ns, 1 alloc | n/a | 218 ns, 13 allocs | **51 ns, 0 allocs** |
-| e. parallel success through a breaker | 342 ns, 0 allocs | n/a | 545 ns, 14 allocs | 337 ns, 0 allocs |
+| a. success on the first attempt | **40 ns, 0 allocs** | 83 ns, 3 allocs | 286 ns, 14 allocs | n/a |
+| b. 2 failures, then success, no backoff | **148 ns, 0 allocs** | 1001 ns, 10 allocs | 993 ns, 26 allocs | n/a |
+| c. breaker closed, hot path | **84 ns, 0 allocs** | n/a | 478 ns, 14 allocs | 105 ns, 0 allocs |
+| d. breaker open, rejection | 61 ns, 0 allocs | n/a | 239 ns, 13 allocs | **55 ns, 0 allocs** |
+| e. parallel success through a breaker | **219 ns, 0 allocs** | n/a | 674 ns, 14 allocs | 340 ns, 0 allocs |
 
 Where `tx0tx/retry` is not better:
 
-- **c and d: `gobreaker` is faster.** Its breaker is 28% cheaper on the closed hot path and almost four times
-  cheaper at turning a call away. `tx0tx/retry` allocates 144 bytes (the rejection error) for each rejected call;
-  `gobreaker` returns a shared sentinel. Both are small next to a network call, but a breaker in front of a hot
-  in-process path would feel it.
-- **e: a tie with `gobreaker`** (342 against 337 ns; the runs overlap), and the parallel runs are the noisiest here.
-- The `tx0tx/retry` breaker pays for sitting inside a retry stage; with `Attempts(1)` the stage does little, but it
-  is still there in c, d and e. That is the price of one object for retry and breaker, and `gobreaker` has no retry.
+- **d: `gobreaker` is still a little faster at turning a call away** (55 against 61 ns, about 10%; in other runs
+  the gap was 52 against 50 ns). Both are allocation-free. A rejected call costs `tx0tx/retry` the monotonic clock
+  read, the retry stage's bookkeeping and the breaker's atomic deadline check; `gobreaker` has no retry stage to
+  pass through.
+- c and e are wins now: the closed breaker admits with one atomic load and takes its lock once per call, and an open
+  one rejects from an atomic deadline without the lock. In the parallel run that is a third less than `gobreaker`.
+- The `tx0tx/retry` breaker still pays for sitting inside a retry stage; with `Attempts(1)` the stage does little, but
+  it is there in c, d and e. That is the price of one object for retry and breaker, and `gobreaker` has no retry.
+- A call the breaker rejects on the first attempt returns `retry.ErrOpen` itself, not an `*Exhausted`, because no
+  attempt ran; `errors.Is(err, retry.ErrOpen)` works either way.
 
 Caveats about the setup:
 
-- `retry.Backoff` refuses a zero base, so a and b use 1 ns, whose full jitter is 0 or 1 ns. The libraries that accept
-  zero (`backoff.ZeroBackOff`, failsafe's default) cannot be matched exactly; the 2 allocations in b are on
-  the retry path (not split further).
+- a and b use `retry.NoBackoff()`, the counterpart of `backoff.ZeroBackOff` and failsafe's default of no delay
+  (`retry.Backoff` still refuses a zero base). An earlier version of this table used a 1 ns base, whose timer cost
+  2 allocations and 300 ns in b.
 - b turns the `tx0tx/retry` budget off with `retry.NoBudget()`. With it on, the benchmark would soon run out of
   retries and measure the refusal. The other libraries have no budget in this scenario.
 - `backoff.Retry` builds its options and timer on every call, which is its API and is counted in its allocations.
