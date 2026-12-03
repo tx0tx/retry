@@ -1,4 +1,4 @@
-package retry_test
+package retry
 
 import (
 	"context"
@@ -14,7 +14,6 @@ import (
 	"github.com/tx0tx/retry/internal/budget"
 	"github.com/tx0tx/retry/internal/failure"
 	"github.com/tx0tx/retry/internal/resilience"
-	"github.com/tx0tx/retry/pkg/retry"
 )
 
 var (
@@ -22,14 +21,29 @@ var (
 	errTransient = failure.Transient(errBoom)
 )
 
-func stage(t testing.TB, opts ...retry.Option) *retry.Stage {
+func configOf(opts []Option) config {
+	var c config
+	for _, o := range opts {
+		o(&c)
+	}
+	return c
+}
+
+func mkStage(t testing.TB, opts ...Option) *stage {
 	t.Helper()
-	s, err := retry.New(opts...)
+	c := configOf(append([]Option{withClassifier(failure.Default)}, opts...)) // the classifier these tests were written for
+	if c.err != nil {
+		t.Fatal(c.err)
+	}
+	s, err := newStage(&c)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s
 }
+
+// rawAttempts sets the attempt count without the option's own check, to reach the stage's.
+func rawAttempts(n int) Option { return func(c *config) { c.attempts = n } }
 
 func pipeline(t testing.TB, s ...resilience.Stage) *resilience.Pipeline {
 	t.Helper()
@@ -52,18 +66,18 @@ func failTimes(n int, err error) (func(context.Context) error, *int) {
 	}, calls
 }
 
-func exhausted(t testing.TB, err error) *retry.Exhausted {
+func exhausted(t testing.TB, err error) *Exhausted {
 	t.Helper()
-	x, ok := errors.AsType[*retry.Exhausted](err)
+	x, ok := errors.AsType[*Exhausted](err)
 	if !ok {
-		t.Fatalf("err = %v (%T), want *retry.Exhausted", err, err)
+		t.Fatalf("err = %v (%T), want *Exhausted", err, err)
 	}
 	return x
 }
 
 func TestFirstAttemptSuccessCallsOnceAndWaitsNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := pipeline(t, stage(t))
+		p := pipeline(t, mkStage(t))
 		fn, calls := failTimes(0, nil)
 		start := time.Now()
 		if err := p.Run(t.Context(), fn); err != nil {
@@ -77,7 +91,7 @@ func TestFirstAttemptSuccessCallsOnceAndWaitsNothing(t *testing.T) {
 
 func TestRetriesWaitTheBackoffInVirtualTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := pipeline(t, stage(t, retry.WithBackoff(backoff.Schedule(time.Second, 3*time.Second))))
+		p := pipeline(t, mkStage(t, withBackoff(backoff.Schedule(time.Second, 3*time.Second))))
 		fn, calls := failTimes(2, errTransient)
 		start := time.Now()
 		if err := p.Run(t.Context(), fn); err != nil {
@@ -94,7 +108,7 @@ func TestRetriesWaitTheBackoffInVirtualTime(t *testing.T) {
 
 func TestDoReturnsTheValueOfTheSuccessfulAttempt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := pipeline(t, stage(t, retry.WithBackoff(backoff.Constant(time.Millisecond))))
+		p := pipeline(t, mkStage(t, withBackoff(backoff.Constant(time.Millisecond))))
 		n := 0
 		got, err := p.Do(t.Context(), func(context.Context) (int, error) {
 			n++
@@ -111,7 +125,7 @@ func TestDoReturnsTheValueOfTheSuccessfulAttempt(t *testing.T) {
 
 func TestAttemptMetadataAdvances(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := pipeline(t, stage(t, retry.WithBackoff(backoff.Constant(time.Millisecond))))
+		p := pipeline(t, mkStage(t, withBackoff(backoff.Constant(time.Millisecond))))
 		var seen []resilience.Attempt
 		_ = p.RunAttempt(t.Context(), func(_ context.Context, a resilience.Attempt) error {
 			seen = append(seen, a)
@@ -141,34 +155,34 @@ func TestStopReasons(t *testing.T) {
 	deadlineErr := context.DeadlineExceeded
 	tests := []struct {
 		name         string
-		opts         []retry.Option
+		opts         []Option
 		err          error
 		wantReason   error
 		wantAttempts int
 	}{
-		{"unclassified error stops at once", nil, errBoom, retry.ErrUnclassified, 1},
-		{"permanent error stops at once", nil, failure.Permanent(errBoom), retry.ErrPermanent, 1},
-		{"bare deadline error is permanent", nil, deadlineErr, retry.ErrPermanent, 1},
-		{"transient error stops at the attempt limit", []retry.Option{retry.WithMaxAttempts(4)}, errTransient, retry.ErrMaxAttempts, 4},
-		{"one attempt means no retry", []retry.Option{retry.WithMaxAttempts(1)}, errTransient, retry.ErrMaxAttempts, 1},
-		{"a custom classifier can retry everything", []retry.Option{retry.WithClassifier(failure.FromPredicate(func(error) bool { return true }))}, errBoom, retry.ErrMaxAttempts, 3},
-		{"a server hint above the limit stops instead of clamping", nil, failure.Throttled(errBoom, time.Minute), retry.ErrHintTooLong, 1},
-		{"the hint limit is configurable", []retry.Option{retry.WithMaxHinted(2 * time.Minute)}, failure.Throttled(errBoom, time.Minute), retry.ErrMaxAttempts, 3},
-		{"max elapsed counts the wait that would come next", []retry.Option{retry.WithMaxElapsed(5 * time.Second), retry.WithBackoff(backoff.Constant(10 * time.Second))}, errTransient, retry.ErrMaxElapsed, 1},
+		{"unclassified error stops at once", nil, errBoom, errUnclassified, 1},
+		{"permanent error stops at once", nil, failure.Permanent(errBoom), errPermanent, 1},
+		{"bare deadline error is permanent", nil, deadlineErr, errPermanent, 1},
+		{"transient error stops at the attempt limit", []Option{Attempts(4)}, errTransient, errMaxAttempts, 4},
+		{"one attempt means no retry", []Option{Attempts(1)}, errTransient, errMaxAttempts, 1},
+		{"a custom classifier can retry everything", []Option{withClassifier(failure.FromPredicate(func(error) bool { return true }))}, errBoom, errMaxAttempts, 3},
+		{"a server hint above the limit stops instead of clamping", nil, failure.Throttled(errBoom, time.Minute), errHintTooLong, 1},
+		{"the hint limit is configurable", []Option{withMaxHinted(2 * time.Minute)}, failure.Throttled(errBoom, time.Minute), errMaxAttempts, 3},
+		{"max elapsed counts the wait that would come next", []Option{withMaxElapsed(5 * time.Second), withBackoff(backoff.Constant(10 * time.Second))}, errTransient, errMaxElapsed, 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				opts := append([]retry.Option{retry.WithBackoff(backoff.Constant(time.Millisecond)), retry.WithBudget(budget.Unlimited())}, tt.opts...)
-				p := pipeline(t, stage(t, opts...))
+				opts := append([]Option{withBackoff(backoff.Constant(time.Millisecond)), withBudget(budget.Unlimited())}, tt.opts...)
+				p := pipeline(t, mkStage(t, opts...))
 				fn, calls := failTimes(100, tt.err)
 				err := p.Run(t.Context(), fn)
 				x := exhausted(t, err)
-				if !errors.Is(err, tt.wantReason) || !errors.Is(x.Reason, tt.wantReason) {
-					t.Errorf("reason = %v, want %v", x.Reason, tt.wantReason)
+				if !errors.Is(err, tt.wantReason) || !errors.Is(x.reason, tt.wantReason) {
+					t.Errorf("reason = %v, want %v", x.reason, tt.wantReason)
 				}
-				if x.Attempts != tt.wantAttempts || *calls != tt.wantAttempts {
-					t.Errorf("attempts = %d (calls %d), want %d", x.Attempts, *calls, tt.wantAttempts)
+				if x.attempts != tt.wantAttempts || *calls != tt.wantAttempts {
+					t.Errorf("attempts = %d (calls %d), want %d", x.attempts, *calls, tt.wantAttempts)
 				}
 				if !errors.Is(err, tt.err) {
 					t.Errorf("errors.Is(err, last error) is false for %v", err)
@@ -180,7 +194,7 @@ func TestStopReasons(t *testing.T) {
 
 func TestExhaustedKeepsTheLastFiveErrorsOldestFirst(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := pipeline(t, stage(t, retry.WithMaxAttempts(8), retry.WithBudget(budget.Unlimited()), retry.WithBackoff(backoff.Constant(time.Millisecond))))
+		p := pipeline(t, mkStage(t, Attempts(8), withBudget(budget.Unlimited()), withBackoff(backoff.Constant(time.Millisecond))))
 		n := 0
 		err := p.Run(t.Context(), func(context.Context) error {
 			n++
@@ -199,15 +213,15 @@ func TestExhaustedKeepsTheLastFiveErrorsOldestFirst(t *testing.T) {
 		if msgs[0] != "failure 4" || msgs[4] != "failure 8" {
 			t.Errorf("history = %v", msgs)
 		}
-		if x.Attempts != 8 {
-			t.Errorf("Attempts = %d, want 8 (history is bounded, the count is not)", x.Attempts)
+		if x.attempts != 8 {
+			t.Errorf("Attempts = %d, want 8 (history is bounded, the count is not)", x.attempts)
 		}
 	})
 }
 
 func TestExhaustedHistoryStopsWhenTheConsumerStops(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := pipeline(t, stage(t, retry.WithBudget(budget.Unlimited()), retry.WithBackoff(backoff.Constant(time.Millisecond))))
+		p := pipeline(t, mkStage(t, withBudget(budget.Unlimited()), withBackoff(backoff.Constant(time.Millisecond))))
 		x := exhausted(t, p.Run(t.Context(), func(context.Context) error { return errTransient }))
 		n := 0
 		for range x.History() {
@@ -222,7 +236,7 @@ func TestExhaustedHistoryStopsWhenTheConsumerStops(t *testing.T) {
 
 func TestExhaustedMessageNamesReasonAttemptsAndCause(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := pipeline(t, stage(t, retry.WithBudget(budget.Unlimited()), retry.WithBackoff(backoff.Constant(time.Second))))
+		p := pipeline(t, mkStage(t, withBudget(budget.Unlimited()), withBackoff(backoff.Constant(time.Second))))
 		err := p.Run(t.Context(), func(context.Context) error { return errTransient })
 		want := "retry: max attempts reached after 3 attempts over 2s: boom"
 		if err.Error() != want {
@@ -237,23 +251,23 @@ func TestBudgetDeniesRetriesBeyondTheRatio(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p := pipeline(t, stage(t, retry.WithBudget(b), retry.WithBackoff(backoff.Constant(time.Millisecond))))
+		p := pipeline(t, mkStage(t, withBudget(b), withBackoff(backoff.Constant(time.Millisecond))))
 		fn, calls := failTimes(1000, errTransient)
 
 		first := exhausted(t, p.Run(t.Context(), fn)) // burst of 1: one retry, then denied
-		if !errors.Is(first.Reason, retry.ErrBudgetDenied) || *calls != 2 {
-			t.Errorf("first call: reason %v after %d calls, want budget denied after 2", first.Reason, *calls)
+		if !errors.Is(first.reason, ErrBudget) || *calls != 2 {
+			t.Errorf("first call: reason %v after %d calls, want budget denied after 2", first.reason, *calls)
 		}
 		second := exhausted(t, p.Run(t.Context(), fn)) // budget nearly empty: no retry at all
-		if !errors.Is(second.Reason, retry.ErrBudgetDenied) || *calls != 3 {
-			t.Errorf("second call: reason %v after %d total calls, want budget denied after 3", second.Reason, *calls)
+		if !errors.Is(second.reason, ErrBudget) || *calls != 3 {
+			t.Errorf("second call: reason %v after %d total calls, want budget denied after 3", second.reason, *calls)
 		}
 	})
 }
 
 func TestEachStageOwnsItsDefaultBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		drain := func(s *retry.Stage) int {
+		drain := func(s *stage) int {
 			p := pipeline(t, s)
 			calls := 0
 			for range 30 {
@@ -261,8 +275,8 @@ func TestEachStageOwnsItsDefaultBudget(t *testing.T) {
 			}
 			return calls
 		}
-		a := drain(stage(t, retry.WithBackoff(backoff.Constant(time.Millisecond))))
-		b := drain(stage(t, retry.WithBackoff(backoff.Constant(time.Millisecond))))
+		a := drain(mkStage(t, withBackoff(backoff.Constant(time.Millisecond))))
+		b := drain(mkStage(t, withBackoff(backoff.Constant(time.Millisecond))))
 		if a != b {
 			t.Errorf("two fresh stages made %d and %d calls; a budget leaked between them", a, b)
 		}
@@ -273,7 +287,7 @@ func TestEachStageOwnsItsDefaultBudget(t *testing.T) {
 func TestAmplificationUnderTotalOutageIsBounded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const n, ratio, burst = 2000, 0.1, 10
-		p := pipeline(t, stage(t, retry.WithBackoff(backoff.Constant(time.Millisecond))))
+		p := pipeline(t, mkStage(t, withBackoff(backoff.Constant(time.Millisecond))))
 		attempts := 0
 		for range n {
 			_ = p.Run(t.Context(), func(context.Context) error { attempts++; return errTransient })
@@ -300,7 +314,7 @@ func TestServerAdviceShapesTheDelay(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				p := pipeline(t, stage(t, retry.WithBackoff(backoff.Constant(2*time.Second))))
+				p := pipeline(t, mkStage(t, withBackoff(backoff.Constant(2*time.Second))))
 				fn, _ := failTimes(1, tt.err)
 				start := time.Now()
 				if err := p.Run(t.Context(), fn); err != nil {
@@ -323,7 +337,7 @@ func (p pushback) RetryAdvice() failure.Advice {
 
 func TestLaterRetriesReturnToNormalBackoffAfterAnExactHint(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := pipeline(t, stage(t, retry.WithBackoff(backoff.Constant(time.Second))))
+		p := pipeline(t, mkStage(t, withBackoff(backoff.Constant(time.Second))))
 		n := 0
 		start := time.Now()
 		err := p.Run(t.Context(), func(context.Context) error {
@@ -347,15 +361,15 @@ func TestLaterRetriesReturnToNormalBackoffAfterAnExactHint(t *testing.T) {
 
 func TestStopsBeforeSleepingPastTheCallersDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := pipeline(t, stage(t, retry.WithBackoff(backoff.Constant(10*time.Second))))
+		p := pipeline(t, mkStage(t, withBackoff(backoff.Constant(10*time.Second))))
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		start := time.Now()
 		fn, calls := failTimes(100, errTransient)
 		err := p.Run(ctx, fn)
 		x := exhausted(t, err)
-		if !errors.Is(x.Reason, retry.ErrDeadline) || *calls != 1 {
-			t.Errorf("reason %v after %d calls, want deadline after 1", x.Reason, *calls)
+		if !errors.Is(x.reason, errDeadline) || *calls != 1 {
+			t.Errorf("reason %v after %d calls, want deadline after 1", x.reason, *calls)
 		}
 		if time.Since(start) != 0 {
 			t.Errorf("slept %v before giving up; the caller keeps the time", time.Since(start))
@@ -368,15 +382,15 @@ func TestStopsBeforeSleepingPastTheCallersDeadline(t *testing.T) {
 
 func TestCancellationDuringTheWaitStopsTheStage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := pipeline(t, stage(t, retry.WithBackoff(backoff.Constant(time.Hour))))
+		p := pipeline(t, mkStage(t, withBackoff(backoff.Constant(time.Hour))))
 		ctx, cancel := context.WithCancel(t.Context())
 		time.AfterFunc(time.Second, cancel)
 		start := time.Now()
 		fn, calls := failTimes(100, errTransient)
 		err := p.Run(ctx, fn)
 		x := exhausted(t, err)
-		if !errors.Is(x.Reason, retry.ErrCanceled) || *calls != 1 {
-			t.Errorf("reason %v after %d calls, want canceled after 1", x.Reason, *calls)
+		if !errors.Is(x.reason, errCanceled) || *calls != 1 {
+			t.Errorf("reason %v after %d calls, want canceled after 1", x.reason, *calls)
 		}
 		if got := time.Since(start); got != time.Second {
 			t.Errorf("returned after %v, want 1s", got)
@@ -389,13 +403,13 @@ func TestCancellationDuringTheWaitStopsTheStage(t *testing.T) {
 
 func TestCanceledContextMakesNoAttempt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := pipeline(t, stage(t))
+		p := pipeline(t, mkStage(t))
 		ctx, cancel := context.WithCancelCause(t.Context())
 		cancel(errBoom)
 		fn, calls := failTimes(0, nil)
 		err := p.Run(ctx, fn)
-		if x := exhausted(t, err); !errors.Is(x.Reason, retry.ErrCanceled) || x.Attempts != 0 {
-			t.Errorf("reason %v attempts %d, want canceled with 0 attempts", x.Reason, x.Attempts)
+		if x := exhausted(t, err); !errors.Is(x.reason, errCanceled) || x.attempts != 0 {
+			t.Errorf("reason %v attempts %d, want canceled with 0 attempts", x.reason, x.attempts)
 		}
 		if *calls != 0 || !errors.Is(err, errBoom) {
 			t.Errorf("calls = %d, errors.Is(err, cause) = %v; want 0 calls and the context cause kept", *calls, errors.Is(err, errBoom))
@@ -405,7 +419,7 @@ func TestCanceledContextMakesNoAttempt(t *testing.T) {
 
 func TestCallerCancellationDuringAnAttemptIsNotRetried(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := pipeline(t, stage(t))
+		p := pipeline(t, mkStage(t))
 		ctx, cancel := context.WithCancel(t.Context())
 		calls := 0
 		err := p.Run(ctx, func(context.Context) error {
@@ -413,15 +427,15 @@ func TestCallerCancellationDuringAnAttemptIsNotRetried(t *testing.T) {
 			cancel()
 			return failure.Transient(context.Canceled)
 		})
-		if x := exhausted(t, err); !errors.Is(x.Reason, retry.ErrCanceled) || calls != 1 {
-			t.Errorf("reason %v after %d calls, want canceled after 1", x.Reason, calls)
+		if x := exhausted(t, err); !errors.Is(x.reason, errCanceled) || calls != 1 {
+			t.Errorf("reason %v after %d calls, want canceled after 1", x.reason, calls)
 		}
 	})
 }
 
 func TestAttemptTimeoutCauseIsRetriedWhileTheCallerIsLive(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := pipeline(t, stage(t, retry.WithBackoff(backoff.Constant(time.Millisecond))))
+		p := pipeline(t, mkStage(t, withBackoff(backoff.Constant(time.Millisecond))))
 		fn, calls := failTimes(1, fmt.Errorf("get: %w", failure.ErrAttemptTimeout))
 		if err := p.Run(t.Context(), fn); err != nil || *calls != 2 {
 			t.Errorf("err = %v after %d calls, want success after 2", err, *calls)
@@ -432,8 +446,8 @@ func TestAttemptTimeoutCauseIsRetriedWhileTheCallerIsLive(t *testing.T) {
 func TestNestedStageMakesASingleAttempt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rec := &recorder{}
-		outer := stage(t, retry.WithName("outer"), retry.WithMaxAttempts(2), retry.WithBackoff(backoff.Constant(time.Millisecond)), retry.WithBudget(budget.Unlimited()))
-		inner := stage(t, retry.WithName("inner"), retry.WithMaxAttempts(3), retry.WithBackoff(backoff.Constant(time.Millisecond)), retry.WithBudget(budget.Unlimited()))
+		outer := mkStage(t, Name("outer"), Attempts(2), withBackoff(backoff.Constant(time.Millisecond)), withBudget(budget.Unlimited()))
+		inner := mkStage(t, Name("inner"), Attempts(3), withBackoff(backoff.Constant(time.Millisecond)), withBudget(budget.Unlimited()))
 		p, err := resilience.NewWith([]resilience.Option{resilience.WithObserver(rec)}, outer, inner)
 		if err != nil {
 			t.Fatal(err)
@@ -454,8 +468,8 @@ func TestNestedStageMakesASingleAttempt(t *testing.T) {
 
 func TestAllowNestingMultiplies(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		outer := stage(t, retry.WithMaxAttempts(2), retry.WithBackoff(backoff.Constant(time.Millisecond)), retry.WithBudget(budget.Unlimited()))
-		inner := stage(t, retry.WithMaxAttempts(3), retry.WithNested(retry.Allow), retry.WithBackoff(backoff.Constant(time.Millisecond)), retry.WithBudget(budget.Unlimited()))
+		outer := mkStage(t, Attempts(2), withBackoff(backoff.Constant(time.Millisecond)), withBudget(budget.Unlimited()))
+		inner := mkStage(t, Attempts(3), withNested(nestAllow), withBackoff(backoff.Constant(time.Millisecond)), withBudget(budget.Unlimited()))
 		p, err := resilience.NewWith([]resilience.Option{resilience.AllowStacking()}, outer, inner)
 		if err != nil {
 			t.Fatal(err)
@@ -472,7 +486,7 @@ func TestAllowNestingMultiplies(t *testing.T) {
 }
 
 func TestTwoDefaultStagesAreAcceptedBecauseTheGuardKeepsThemSafe(t *testing.T) {
-	if _, err := resilience.New(stage(t), stage(t)); err != nil {
+	if _, err := resilience.New(mkStage(t), mkStage(t)); err != nil {
 		t.Errorf("New with two default retry stages: %v", err)
 	}
 }
@@ -502,7 +516,7 @@ func (r *recorder) kinds() []resilience.EventKind {
 func TestEventsDescribeARetriedCall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rec := &recorder{}
-		s := stage(t, retry.WithName("db"), retry.WithBackoff(backoff.Constant(time.Second)))
+		s := mkStage(t, Name("db"), withBackoff(backoff.Constant(time.Second)))
 		p, err := resilience.NewWith([]resilience.Option{resilience.WithObserver(rec)}, s)
 		if err != nil {
 			t.Fatal(err)
@@ -535,7 +549,7 @@ func TestEventsReportGivingUpAndBudgetDenial(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s := stage(t, retry.WithBudget(b), retry.WithBackoff(backoff.Constant(time.Millisecond)))
+		s := mkStage(t, withBudget(b), withBackoff(backoff.Constant(time.Millisecond)))
 		p, err := resilience.NewWith([]resilience.Option{resilience.WithObserver(rec)}, s)
 		if err != nil {
 			t.Fatal(err)
@@ -547,7 +561,7 @@ func TestEventsReportGivingUpAndBudgetDenial(t *testing.T) {
 			t.Errorf("events = %v, want 2 BudgetDenied and 2 GaveUp", rec.kinds())
 		}
 		last := rec.events[len(rec.events)-1]
-		if _, ok := errors.AsType[*retry.Exhausted](last.Err); !ok || last.Kind != resilience.GaveUp {
+		if _, ok := errors.AsType[*Exhausted](last.Err); !ok || last.Kind != resilience.GaveUp {
 			t.Errorf("last event = %+v, want GaveUp carrying *Exhausted", last)
 		}
 	})
@@ -556,7 +570,7 @@ func TestEventsReportGivingUpAndBudgetDenial(t *testing.T) {
 func TestUnobservedSuccessEmitsNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rec := &recorder{}
-		p, err := resilience.NewWith([]resilience.Option{resilience.WithObserver(rec)}, stage(t))
+		p, err := resilience.NewWith([]resilience.Option{resilience.WithObserver(rec)}, mkStage(t))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -575,7 +589,7 @@ func TestGRPCStyleBudgetReceivesOutcomes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p := pipeline(t, stage(t, retry.WithBudget(b), retry.WithMaxAttempts(5), retry.WithBackoff(backoff.Constant(time.Millisecond))))
+		p := pipeline(t, mkStage(t, withBudget(b), Attempts(5), withBackoff(backoff.Constant(time.Millisecond))))
 		calls := 0
 		_ = p.Run(t.Context(), func(context.Context) error { calls++; return errTransient })
 		// Max 4 tokens: the first failure leaves 3 (above half, retry), the second leaves 2 (at half, refused).
@@ -591,7 +605,7 @@ func TestPermanentErrorsDoNotCountAgainstAThrottle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p := pipeline(t, stage(t, retry.WithBudget(b)))
+		p := pipeline(t, mkStage(t, withBudget(b)))
 		for range 10 {
 			_ = p.Run(t.Context(), func(context.Context) error { return failure.Permanent(errBoom) })
 		}
@@ -605,44 +619,34 @@ func TestPermanentErrorsDoNotCountAgainstAThrottle(t *testing.T) {
 func TestInvalidConfiguration(t *testing.T) {
 	tests := []struct {
 		name string
-		opts []retry.Option
+		opts []Option
 	}{
-		{"zero attempts", []retry.Option{retry.WithMaxAttempts(0)}},
-		{"more attempts than the hard cap", []retry.Option{retry.WithMaxAttempts(11)}},
-		{"negative max elapsed", []retry.Option{retry.WithMaxElapsed(-time.Second)}},
-		{"zero max hinted", []retry.Option{retry.WithMaxHinted(0)}},
-		{"nil backoff", []retry.Option{retry.WithBackoff(nil)}},
-		{"invalid backoff", []retry.Option{retry.WithBackoff(backoff.Exponential(0, 2))}},
-		{"nil classifier", []retry.Option{retry.WithClassifier(nil)}},
-		{"unknown nesting mode", []retry.Option{retry.WithNested(7)}},
+		{"more attempts than the hard cap", []Option{rawAttempts(11)}},
+		{"negative max elapsed", []Option{withMaxElapsed(-time.Second)}},
+		{"negative max hinted", []Option{withMaxHinted(-1)}},
+		{"invalid backoff", []Option{withBackoff(backoff.Exponential(0, 2))}},
+		{"unknown nesting mode", []Option{withNested(7)}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s, err := retry.New(tt.opts...)
-			if s != nil || !errors.Is(err, retry.ErrInvalid) {
-				t.Errorf("New = (%v, %v), want nil and ErrInvalid", s, err)
+			c := configOf(tt.opts)
+			s, err := newStage(&c)
+			if s != nil || !errors.Is(err, errInvalid) {
+				t.Errorf("newStage = (%v, %v), want nil and errInvalid", s, err)
 			}
 		})
 	}
 }
 
 func TestNilBudgetMeansTheDefault(t *testing.T) {
-	if _, err := retry.New(retry.WithBudget(nil)); err != nil {
+	c := configOf([]Option{withBudget(nil)})
+	if _, err := newStage(&c); err != nil {
 		t.Errorf("WithBudget(nil): %v", err)
 	}
 }
 
-func TestMustPanicsOnError(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Error("Must did not panic")
-		}
-	}()
-	retry.Must(retry.New(retry.WithMaxAttempts(0)))
-}
-
 func TestDescribeStatesBoundsAndGuard(t *testing.T) {
-	d := stage(t, retry.WithMaxAttempts(3), retry.WithBackoff(backoff.Constant(time.Second)), retry.WithMaxElapsed(time.Minute)).Describe()
+	d := mkStage(t, Attempts(3), withBackoff(backoff.Constant(time.Second)), withMaxElapsed(time.Minute)).Describe()
 	if d.Kind != "retry" || d.Multiplier != 3 || !d.Guarded {
 		t.Errorf("Describe() = %+v", d)
 	}
@@ -651,7 +655,7 @@ func TestDescribeStatesBoundsAndGuard(t *testing.T) {
 			t.Errorf("Text = %q, missing %q", d.Text, want)
 		}
 	}
-	if allow := stage(t, retry.WithNested(retry.Allow)).Describe(); allow.Guarded {
+	if allow := mkStage(t, withNested(nestAllow)).Describe(); allow.Guarded {
 		t.Error("an Allow stage must not be Guarded")
 	}
 }

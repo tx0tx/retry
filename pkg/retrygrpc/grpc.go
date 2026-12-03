@@ -3,9 +3,10 @@
 // Classification follows the gRPC retry design (gRFC A6):
 //   - Only status codes in the retryable set are repeated; the default set is UNAVAILABLE, the code a server
 //     uses for "I did not do the work, try again". Change it with WithRetryableCodes. Every other status, and
-//     any error from the caller's own context, is permanent.
+//     any error from the caller's own context, is permanent. An error that is not a gRPC status, such as a
+//     failed dial, is repeated.
 //   - A server can answer a retryable failure with the trailer grpc-retry-pushback-ms. A non-negative integer
-//     is the exact delay before the next attempt (the pipeline's backoff is not added); a negative or
+//     is the exact delay before the next attempt (the policy's backoff is not added); a negative or
 //     unparseable value means the server wants no retry, so retrying stops.
 //   - Repeated attempts carry grpc-previous-rpc-attempts, the number of earlier attempts.
 //
@@ -13,8 +14,9 @@
 // failures belong to the caller: replaying a half-consumed stream is not safe without buffering the caller
 // has not asked for.
 //
-// Per-attempt timeouts that cancel the attempt context when the interceptor returns also cancel a stream
-// created by it; bound streams with the call context.
+// A per-attempt timeout (retry.Timeout) cancels the attempt context when the interceptor returns, and with it
+// a stream created by the interceptor; bound streams with the call context, and leave retry.Timeout off
+// policies used for streams.
 package retrygrpc
 
 import (
@@ -31,7 +33,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/tx0tx/retry/internal/failure"
-	"github.com/tx0tx/retry/internal/resilience"
+	"github.com/tx0tx/retry/pkg/retry"
 )
 
 // Metadata keys defined by gRFC A6.
@@ -40,8 +42,8 @@ const (
 	AttemptsKey = "grpc-previous-rpc-attempts"
 )
 
-// MaxPushback caps the delay ParsePushback reports; a server asking for longer is not a transient failure.
-const MaxPushback = time.Hour
+// maxPushback caps the delay parsePushback reports; a server asking for longer is not a transient failure.
+const maxPushback = time.Hour
 
 type config struct {
 	retryable []codes.Code
@@ -63,31 +65,30 @@ func newConfig(opts []Option) config {
 	return cfg
 }
 
-// ParsePushback parses a grpc-retry-pushback-ms value. The result is the delay, at least one nanosecond so
-// that "retry immediately" (0) still reads as an exact delay, and at most MaxPushback. ok is false for a
+// parsePushback parses a grpc-retry-pushback-ms value. The result is the delay, at least one nanosecond so
+// that "retry immediately" (0) still reads as an exact delay, and at most maxPushback. ok is false for a
 // negative or unparseable value, which means the server wants no retry.
-func ParsePushback(value string) (time.Duration, bool) {
+func parsePushback(value string) (time.Duration, bool) {
 	value = strings.TrimSpace(value)
 	ms, err := strconv.ParseInt(value, 10, 64)
 	if err != nil {
 		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(value, "-") {
-			return MaxPushback, true
+			return maxPushback, true
 		}
 		return 0, false
 	}
 	if ms < 0 {
 		return 0, false
 	}
-	if ms >= int64(MaxPushback/time.Millisecond) {
-		return MaxPushback, true
+	if ms >= int64(maxPushback/time.Millisecond) {
+		return maxPushback, true
 	}
 	return max(time.Duration(ms)*time.Millisecond, time.Nanosecond), true
 }
 
-// Classify advises on a failed call given the trailers it ended with (nil is fine). It follows the rules
-// in the package documentation and is meant for use inside this package's interceptors; it is exported so a
-// generated client's own error handling can use the same mapping.
-func Classify(err error, trailer metadata.MD, retryable ...codes.Code) failure.Advice {
+// classify advises on a failed call given the trailers it ended with (nil is fine), following the rules in the
+// package documentation.
+func classify(err error, trailer metadata.MD, retryable ...codes.Code) failure.Advice {
 	if err == nil {
 		return failure.Advice{}
 	}
@@ -96,13 +97,13 @@ func Classify(err error, trailer metadata.MD, retryable ...codes.Code) failure.A
 	}
 	st, ok := status.FromError(err)
 	if !ok {
-		return failure.Default(err)
+		return failure.Advice{Class: failure.ClassTransient}
 	}
 	if !slices.Contains(retryable, st.Code()) {
 		return failure.Advice{Class: failure.ClassPermanent}
 	}
 	if v := trailer.Get(PushbackKey); len(v) > 0 {
-		d, valid := ParsePushback(v[0])
+		d, valid := parsePushback(v[0])
 		if !valid {
 			return failure.Advice{Class: failure.ClassPermanent}
 		}
@@ -134,23 +135,25 @@ func (cfg config) judge(ctx context.Context, err error, trailer metadata.MD) err
 		}
 		return &advised{err: err, adv: adv}
 	}
-	return &advised{err: err, adv: Classify(err, trailer, cfg.retryable...)}
+	return &advised{err: err, adv: classify(err, trailer, cfg.retryable...)}
 }
 
-func withAttempt(ctx context.Context, a resilience.Attempt) context.Context {
+func withAttempt(ctx context.Context, a retry.Attempt) context.Context {
 	if a.Retry == 0 {
 		return ctx
 	}
 	return metadata.AppendToOutgoingContext(ctx, AttemptsKey, strconv.Itoa(a.Retry))
 }
 
-// UnaryClientInterceptor runs each unary call through p.
-func UnaryClientInterceptor(p *resilience.Pipeline, opts ...Option) grpc.UnaryClientInterceptor {
+// UnaryClient returns a client interceptor that runs each unary call through api. Install it with
+// grpc.WithChainUnaryInterceptor. It panics if api is nil.
+func UnaryClient(api *retry.Policy, opts ...Option) grpc.UnaryClientInterceptor {
+	mustPolicy(api)
 	cfg := newConfig(opts)
 	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn,
 		invoker grpc.UnaryInvoker, callOpts ...grpc.CallOption,
 	) error {
-		return p.RunAttempt(ctx, func(ctx context.Context, a resilience.Attempt) error {
+		return api.RunAttempt(ctx, func(ctx context.Context, a retry.Attempt) error {
 			var trailer metadata.MD
 			attemptOpts := append(slices.Clip(callOpts), grpc.Trailer(&trailer))
 			err := invoker(withAttempt(ctx, a), method, req, reply, cc, attemptOpts...)
@@ -159,14 +162,16 @@ func UnaryClientInterceptor(p *resilience.Pipeline, opts ...Option) grpc.UnaryCl
 	}
 }
 
-// StreamClientInterceptor runs the creation of each stream through p; see the package documentation.
-func StreamClientInterceptor(p *resilience.Pipeline, opts ...Option) grpc.StreamClientInterceptor {
+// StreamClient returns a client interceptor that runs the creation of each stream through api; see the
+// package documentation. Install it with grpc.WithChainStreamInterceptor. It panics if api is nil.
+func StreamClient(api *retry.Policy, opts ...Option) grpc.StreamClientInterceptor {
+	mustPolicy(api)
 	cfg := newConfig(opts)
 	return func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
 		streamer grpc.Streamer, callOpts ...grpc.CallOption,
 	) (grpc.ClientStream, error) {
 		var stream grpc.ClientStream
-		err := p.RunAttempt(ctx, func(ctx context.Context, a resilience.Attempt) error {
+		err := api.RunAttempt(ctx, func(ctx context.Context, a retry.Attempt) error {
 			var trailer metadata.MD
 			attemptOpts := append(slices.Clip(callOpts), grpc.Trailer(&trailer))
 			s, err := streamer(withAttempt(ctx, a), desc, cc, method, attemptOpts...)
@@ -180,5 +185,11 @@ func StreamClientInterceptor(p *resilience.Pipeline, opts ...Option) grpc.Stream
 			return nil, err
 		}
 		return stream, nil
+	}
+}
+
+func mustPolicy(api *retry.Policy) {
+	if api == nil {
+		panic("retrygrpc: nil Policy")
 	}
 }

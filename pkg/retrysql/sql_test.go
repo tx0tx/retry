@@ -11,11 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tx0tx/retry/internal/backoff"
-	"github.com/tx0tx/retry/internal/budget"
-	"github.com/tx0tx/retry/internal/resilience"
 	"github.com/tx0tx/retry/pkg/retry"
-	sqlretry "github.com/tx0tx/retry/pkg/retrysql"
+	"github.com/tx0tx/retry/pkg/retrysql"
 )
 
 // stateError is what a Postgres driver's error looks like to this package.
@@ -82,17 +79,15 @@ func open(t *testing.T, f *fake) *sql.DB {
 	return db
 }
 
-func pipeline(t *testing.T) *resilience.Pipeline {
-	t.Helper()
-	s := retry.Must(retry.New(retry.WithBackoff(backoff.Constant(time.Millisecond)), retry.WithBudget(budget.Unlimited())))
-	return resilience.Must(resilience.New(s))
+func policy() *retry.Policy {
+	return retry.New(retry.Backoff(time.Millisecond, time.Millisecond), retry.NoBudget())
 }
 
 func TestSerializationFailureInFnRerunsTheWholeTransaction(t *testing.T) {
 	f := &fake{}
 	db := open(t, f)
 	runs := 0
-	err := sqlretry.Tx(t.Context(), db, pipeline(t), nil, func(context.Context, *sql.Tx) error {
+	err := retrysql.Tx(t.Context(), policy(), db, nil, func(context.Context, *sql.Tx) error {
 		runs++
 		if runs == 1 {
 			return fmt.Errorf("update: %w", &stateError{"40001"})
@@ -111,7 +106,7 @@ func TestDeadlockAtCommitIsRetried(t *testing.T) {
 	f := &fake{commitErrs: []error{&stateError{"40P01"}}}
 	db := open(t, f)
 	runs := 0
-	err := sqlretry.Tx(t.Context(), db, pipeline(t), nil, func(context.Context, *sql.Tx) error { runs++; return nil })
+	err := retrysql.Tx(t.Context(), policy(), db, nil, func(context.Context, *sql.Tx) error { runs++; return nil })
 	if err != nil || runs != 2 || f.commits != 2 {
 		t.Errorf("err=%v runs=%d commits=%d, want nil 2 2", err, runs, f.commits)
 	}
@@ -124,7 +119,7 @@ func TestOtherErrorsAreNotRetriedAndRollBack(t *testing.T) {
 			db := open(t, f)
 			runs := 0
 			boom := &stateError{state}
-			err := sqlretry.Tx(t.Context(), db, pipeline(t), nil, func(context.Context, *sql.Tx) error { runs++; return boom })
+			err := retrysql.Tx(t.Context(), policy(), db, nil, func(context.Context, *sql.Tx) error { runs++; return boom })
 			if !errors.Is(err, boom) || runs != 1 || f.rollbacks != 1 || f.commits != 0 {
 				t.Errorf("err=%v runs=%d rollbacks=%d commits=%d, want boom 1 1 0", err, runs, f.rollbacks, f.commits)
 			}
@@ -136,7 +131,7 @@ func TestUnclassifiedCommitFailureIsNotRetried(t *testing.T) {
 	f := &fake{commitErrs: []error{errors.New("connection lost: commit outcome unknown")}}
 	db := open(t, f)
 	runs := 0
-	err := sqlretry.Tx(t.Context(), db, pipeline(t), nil, func(context.Context, *sql.Tx) error { runs++; return nil })
+	err := retrysql.Tx(t.Context(), policy(), db, nil, func(context.Context, *sql.Tx) error { runs++; return nil })
 	if err == nil || runs != 1 {
 		t.Errorf("err=%v runs=%d, want an error after a single run: the commit may have happened", err, runs)
 	}
@@ -146,12 +141,12 @@ func TestRetriesStopAtMaxAttemptsWithTheLastError(t *testing.T) {
 	f := &fake{}
 	db := open(t, f)
 	runs := 0
-	err := sqlretry.Tx(t.Context(), db, pipeline(t), nil, func(context.Context, *sql.Tx) error {
+	err := retrysql.Tx(t.Context(), policy(), db, nil, func(context.Context, *sql.Tx) error {
 		runs++
 		return &stateError{"40001"}
 	})
-	var se *stateError
-	if !errors.As(err, &se) || !errors.Is(err, retry.ErrMaxAttempts) || runs != 3 {
+	x, isExhausted := errors.AsType[*retry.Exhausted](err)
+	if _, ok := errors.AsType[*stateError](err); !ok || !isExhausted || x.Attempts() != 3 || runs != 3 {
 		t.Errorf("err=%v runs=%d, want a max-attempts error wrapping the 40001 after 3 runs", err, runs)
 	}
 }
@@ -164,7 +159,7 @@ func TestPanicInFnRollsBackAndPropagates(t *testing.T) {
 			t.Errorf("recovered %v with %d rollbacks, want kaboom and 1", r, f.rollbacks)
 		}
 	}()
-	_ = sqlretry.Tx(t.Context(), db, pipeline(t), nil, func(context.Context, *sql.Tx) error { panic("kaboom") })
+	_ = retrysql.Tx(t.Context(), policy(), db, nil, func(context.Context, *sql.Tx) error { panic("kaboom") })
 }
 
 func TestRollbackFailureIsJoinedToTheCause(t *testing.T) {
@@ -172,21 +167,15 @@ func TestRollbackFailureIsJoinedToTheCause(t *testing.T) {
 	f := &fake{rollbackErr: rb}
 	db := open(t, f)
 	cause := errors.New("cause")
-	err := sqlretry.Tx(t.Context(), db, pipeline(t), nil, func(context.Context, *sql.Tx) error { return cause })
+	err := retrysql.Tx(t.Context(), policy(), db, nil, func(context.Context, *sql.Tx) error { return cause })
 	if !errors.Is(err, cause) || !errors.Is(err, rb) {
 		t.Errorf("err = %v, want both the cause and the rollback error", err)
 	}
 }
 
-func TestClassifyAndRetryable(t *testing.T) {
-	if !sqlretry.Retryable(fmt.Errorf("wrapped: %w", &stateError{"40001"})) || sqlretry.Retryable(&stateError{"23505"}) ||
-		sqlretry.Retryable(nil) || sqlretry.Retryable(errors.New("x")) {
+func TestRetryable(t *testing.T) {
+	if !retrysql.Retryable(fmt.Errorf("wrapped: %w", &stateError{"40001"})) || retrysql.Retryable(&stateError{"23505"}) ||
+		retrysql.Retryable(nil) || retrysql.Retryable(errors.New("x")) {
 		t.Error("Retryable misjudged a case")
-	}
-	if got := sqlretry.Classify(&stateError{"40P01"}); got.Class.String() != "transient" {
-		t.Errorf("Classify(40P01) = %v, want transient", got)
-	}
-	if got := sqlretry.Classify(context.Canceled); got.Class.String() != "permanent" {
-		t.Errorf("Classify(Canceled) = %v, want the default's permanent", got)
 	}
 }

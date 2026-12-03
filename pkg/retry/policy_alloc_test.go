@@ -1,0 +1,64 @@
+package retry_test
+
+import (
+	"context"
+	"testing"
+
+	"github.com/tx0tx/retry/pkg/retry"
+)
+
+func ok(context.Context) error { return nil }
+
+func okValue(context.Context) (int, error) { return 1, nil }
+
+// fullPolicy is retry with its budget, a breaker and a bulkhead: the heaviest pipeline on the common path.
+func fullPolicy() *retry.Policy {
+	return retry.New(retry.Breaker(retry.FailureRate(0.5, 20)), retry.Bulkhead(1<<20, retry.Queue(8)))
+}
+
+// A successful first attempt costs nothing for Run, with every stage on, and at most one allocation for Do.
+func TestAPolicyDoesNotAllocateOnSuccess(t *testing.T) {
+	ctx := context.Background()
+	for name, api := range map[string]*retry.Policy{"retry": retry.New(), "retry+breaker+bulkhead": fullPolicy()} {
+		if got := testing.AllocsPerRun(200, func() { _ = api.Run(ctx, ok) }); got != 0 {
+			t.Errorf("%s: Run allocates %v per call, want 0", name, got)
+		}
+		if got := testing.AllocsPerRun(200, func() { _, _ = retry.DoWith(ctx, api, okValue) }); got > 1 {
+			t.Errorf("%s: DoWith allocates %v per call, want at most 1", name, got)
+		}
+	}
+	if got := testing.AllocsPerRun(200, func() { _, _ = retry.Do(ctx, okValue) }); got > 1 {
+		t.Errorf("Do allocates %v per call, want at most 1", got)
+	}
+}
+
+// BenchmarkPolicy is the policy with every stage on, no contention.
+func BenchmarkPolicy(b *testing.B) {
+	api := fullPolicy()
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = api.Run(ctx, ok)
+	}
+}
+
+// BenchmarkPolicyParallel is the same under contention, one goroutine per GOMAXPROCS.
+func BenchmarkPolicyParallel(b *testing.B) {
+	api := fullPolicy()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_ = api.Run(ctx, ok)
+		}
+	})
+}
+
+// BenchmarkPolicyDo is the default policy, which allocates the result carrier.
+func BenchmarkPolicyDo(b *testing.B) {
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = retry.Do(ctx, okValue)
+	}
+}

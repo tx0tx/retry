@@ -15,24 +15,13 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/tx0tx/retry/internal/backoff"
-	"github.com/tx0tx/retry/internal/budget"
-	"github.com/tx0tx/retry/internal/resilience"
 	"github.com/tx0tx/retry/pkg/retry"
 	httpretry "github.com/tx0tx/retry/pkg/retryhttp"
 )
 
-func newPipeline(t testing.TB, opts ...retry.Option) *resilience.Pipeline {
-	t.Helper()
-	opts = append([]retry.Option{
-		retry.WithBackoff(backoff.Constant(10 * time.Millisecond)),
-		retry.WithBudget(budget.Unlimited()),
-	}, opts...)
-	p, err := resilience.New(retry.Must(retry.New(opts...)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return p
+func newPolicy(opts ...retry.Option) *retry.Policy {
+	opts = append([]retry.Option{retry.Backoff(10*time.Millisecond, 10*time.Millisecond), retry.NoBudget()}, opts...)
+	return retry.New(opts...)
 }
 
 // script is a server whose Nth response is steps[N-1]; it records what it saw.
@@ -70,10 +59,10 @@ func status(code int, headers ...string) func(http.ResponseWriter) {
 }
 
 // client returns a client that goes through the retry transport to an in-memory server.
-func client(t *testing.T, h http.Handler, p *resilience.Pipeline, opts ...httpretry.Option) (*http.Client, string) {
+func client(t *testing.T, h http.Handler, p *retry.Policy, opts ...httpretry.Option) (*http.Client, string) {
 	t.Helper()
 	srv := httptest.NewTestServer(t, h)
-	return &http.Client{Transport: httpretry.NewTransport(srv.Client().Transport, p, opts...)}, srv.URL
+	return &http.Client{Transport: httpretry.Transport(p, srv.Client().Transport, opts...)}, srv.URL
 }
 
 func readBody(t *testing.T, resp *http.Response) string {
@@ -91,7 +80,7 @@ func TestRetryAfterSecondsIsWaitedOutInVirtualTime(t *testing.T) {
 		s := &script{steps: []func(http.ResponseWriter){
 			status(503, "Retry-After", "2"), status(429, "Retry-After", "3"), status(200),
 		}}
-		c, url := client(t, s, newPipeline(t, retry.WithMaxAttempts(3)))
+		c, url := client(t, s, newPolicy(retry.Attempts(3)))
 		start := time.Now()
 		resp, err := c.Get(url)
 		if err != nil {
@@ -111,7 +100,7 @@ func TestRetryAfterHTTPDateIsRelativeToNow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		date := time.Now().Add(4 * time.Second).UTC().Format(http.TimeFormat)
 		s := &script{steps: []func(http.ResponseWriter){status(503, "Retry-After", date), status(200)}}
-		c, url := client(t, s, newPipeline(t))
+		c, url := client(t, s, newPolicy())
 		start := time.Now()
 		resp, err := c.Get(url)
 		if err != nil {
@@ -127,7 +116,7 @@ func TestRetryAfterHTTPDateIsRelativeToNow(t *testing.T) {
 func TestRetryAfterBeyondTheHintLimitStopsAndReturnsTheResponse(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &script{steps: []func(http.ResponseWriter){status(503, "Retry-After", "120"), status(200)}}
-		c, url := client(t, s, newPipeline(t))
+		c, url := client(t, s, newPolicy())
 		resp, err := c.Get(url)
 		if err != nil {
 			t.Fatal(err)
@@ -141,7 +130,7 @@ func TestRetryAfterBeyondTheHintLimitStopsAndReturnsTheResponse(t *testing.T) {
 func TestExhaustedRetriesReturnTheLastResponseUnread(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &script{steps: []func(http.ResponseWriter){status(500), status(502), status(504)}}
-		c, url := client(t, s, newPipeline(t))
+		c, url := client(t, s, newPolicy())
 		resp, err := c.Get(url)
 		if err != nil {
 			t.Fatal(err)
@@ -160,7 +149,7 @@ func TestStatusesThatAreResultsAreNotRetried(t *testing.T) {
 		t.Run(strconv.Itoa(code), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s := &script{steps: []func(http.ResponseWriter){status(code), status(200)}}
-				c, url := client(t, s, newPipeline(t))
+				c, url := client(t, s, newPolicy())
 				c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 				resp, err := c.Get(url)
 				if err != nil {
@@ -178,7 +167,7 @@ func TestStatusesThatAreResultsAreNotRetried(t *testing.T) {
 func TestPostWithoutIdempotencyKeyIsSentOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &script{steps: []func(http.ResponseWriter){status(503), status(200)}}
-		c, url := client(t, s, newPipeline(t))
+		c, url := client(t, s, newPolicy())
 		resp, err := c.Post(url, "text/plain", strings.NewReader("x"))
 		if err != nil {
 			t.Fatal(err)
@@ -193,7 +182,7 @@ func TestPostWithoutIdempotencyKeyIsSentOnce(t *testing.T) {
 func TestPostWithIdempotencyKeyIsRetriedWithItsBodyReplayed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &script{steps: []func(http.ResponseWriter){status(503), status(200)}}
-		c, url := client(t, s, newPipeline(t))
+		c, url := client(t, s, newPolicy())
 		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, url, strings.NewReader("payload"))
 		req.Header.Set("Idempotency-Key", "k1")
 		resp, err := c.Do(req)
@@ -213,7 +202,7 @@ func TestPostWithIdempotencyKeyIsRetriedWithItsBodyReplayed(t *testing.T) {
 func TestBodyWithoutGetBodyIsNotRepeated(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &script{steps: []func(http.ResponseWriter){status(503), status(200)}}
-		c, url := client(t, s, newPipeline(t))
+		c, url := client(t, s, newPolicy())
 		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, url, io.NopCloser(strings.NewReader("once")))
 		resp, err := c.Do(req)
 		if err != nil {
@@ -229,7 +218,7 @@ func TestBodyWithoutGetBodyIsNotRepeated(t *testing.T) {
 func TestAttemptHeaderCountsEarlierAttemptsOnRepeats(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &script{steps: []func(http.ResponseWriter){status(500), status(500), status(200)}}
-		c, url := client(t, s, newPipeline(t))
+		c, url := client(t, s, newPolicy())
 		resp, err := c.Get(url)
 		if err != nil {
 			t.Fatal(err)
@@ -248,7 +237,7 @@ func TestAttemptHeaderCanBeRenamedOrDisabled(t *testing.T) {
 			seen = append(seen, r.Header.Get("Retry-Count")+"|"+r.Header.Get("X-Retry-Attempt"))
 			w.WriteHeader(http.StatusInternalServerError)
 		})
-		c, url := client(t, h, newPipeline(t, retry.WithMaxAttempts(2)), httpretry.WithAttemptHeader("Retry-Count"))
+		c, url := client(t, h, newPolicy(retry.Attempts(2)), httpretry.WithAttemptHeader("Retry-Count"))
 		resp, err := c.Get(url)
 		if err != nil {
 			t.Fatal(err)
@@ -263,7 +252,7 @@ func TestAttemptHeaderCanBeRenamedOrDisabled(t *testing.T) {
 func TestCallerRequestIsNotModified(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &script{steps: []func(http.ResponseWriter){status(500), status(200)}}
-		c, url := client(t, s, newPipeline(t))
+		c, url := client(t, s, newPolicy())
 		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
 		resp, err := c.Do(req)
 		if err != nil {
@@ -279,7 +268,7 @@ func TestCallerRequestIsNotModified(t *testing.T) {
 func TestCustomIdempotencyRuleOverridesTheDefault(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &script{steps: []func(http.ResponseWriter){status(503), status(200)}}
-		c, url := client(t, s, newPipeline(t), httpretry.WithIdempotent(func(*http.Request) bool { return true }))
+		c, url := client(t, s, newPolicy(), httpretry.WithIdempotent(func(*http.Request) bool { return true }))
 		resp, err := c.Post(url, "text/plain", strings.NewReader("x"))
 		if err != nil {
 			t.Fatal(err)
@@ -294,7 +283,7 @@ func TestCustomIdempotencyRuleOverridesTheDefault(t *testing.T) {
 func TestCancelDuringBackoffFailsTheRequest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &script{steps: []func(http.ResponseWriter){status(503, "Retry-After", "10"), status(200)}}
-		c, url := client(t, s, newPipeline(t))
+		c, url := client(t, s, newPolicy())
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		time.AfterFunc(3*time.Second, cancel)
@@ -313,7 +302,7 @@ func TestCancelDuringBackoffFailsTheRequest(t *testing.T) {
 func TestDeadlineTooNearForTheWaitReturnsTheResponse(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &script{steps: []func(http.ResponseWriter){status(503, "Retry-After", "10"), status(200)}}
-		c, url := client(t, s, newPipeline(t))
+		c, url := client(t, s, newPolicy())
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 		defer cancel()
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
@@ -351,7 +340,7 @@ func TestConnectionResetIsRetriedForGetButNotForPost(t *testing.T) {
 		reset := &net.OpError{Op: "read", Err: syscall.ECONNRESET}
 
 		get := &failingBase{errs: []error{reset}, next: srv.Client().Transport}
-		c := &http.Client{Transport: httpretry.NewTransport(get, newPipeline(t))}
+		c := &http.Client{Transport: httpretry.Transport(newPolicy(), get)}
 		resp, err := c.Get(srv.URL)
 		if err != nil {
 			t.Fatal(err)
@@ -362,7 +351,7 @@ func TestConnectionResetIsRetriedForGetButNotForPost(t *testing.T) {
 		}
 
 		post := &failingBase{errs: []error{reset}, next: srv.Client().Transport}
-		c = &http.Client{Transport: httpretry.NewTransport(post, newPipeline(t))}
+		c = &http.Client{Transport: httpretry.Transport(newPolicy(), post)}
 		if _, err = c.Post(srv.URL, "text/plain", strings.NewReader("x")); !errors.Is(err, syscall.ECONNRESET) {
 			t.Errorf("POST err = %v, want the reset", err)
 		}
@@ -372,16 +361,6 @@ func TestConnectionResetIsRetriedForGetButNotForPost(t *testing.T) {
 	})
 }
 
-// rejecting is a stage that refuses every call, like an open breaker.
-type rejecting struct{}
-
-var errRejected = errors.New("rejected")
-
-func (rejecting) Wrap(resilience.Op) resilience.Op {
-	return func(context.Context, resilience.Attempt) error { return errRejected }
-}
-func (rejecting) Describe() resilience.Description { return resilience.Description{Kind: "reject"} }
-
 type closeSpy struct {
 	io.Reader
 	closed bool
@@ -390,23 +369,24 @@ type closeSpy struct {
 func (c *closeSpy) Close() error { c.closed = true; return nil }
 
 func TestRefusedCallStillClosesTheRequestBody(t *testing.T) {
-	p := resilience.Must(resilience.New(rejecting{}))
-	tr := httpretry.NewTransport(http.DefaultTransport, p)
+	api := retry.New(retry.Breaker(retry.ConsecutiveFailures(1)))
+	_ = api.Run(t.Context(), func(context.Context) error { return errors.New("down") }) // trips the breaker
+	tr := httpretry.Transport(api, http.DefaultTransport)
 	body := &closeSpy{Reader: strings.NewReader("x")}
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, "http://example.com/", body)
-	if _, err := tr.RoundTrip(req); !errors.Is(err, errRejected) {
-		t.Fatalf("err = %v, want the stage's rejection", err)
+	if _, err := tr.RoundTrip(req); !errors.Is(err, retry.ErrOpen) {
+		t.Fatalf("err = %v, want the breaker's rejection", err)
 	}
 	if !body.closed {
 		t.Error("request body not closed after a refused call")
 	}
 }
 
-func TestNilPipelinePanics(t *testing.T) {
+func TestNilPolicyPanics(t *testing.T) {
 	defer func() {
 		if recover() == nil {
-			t.Error("NewTransport(nil pipeline) did not panic")
+			t.Error("Transport(nil policy) did not panic")
 		}
 	}()
-	httpretry.NewTransport(nil, nil)
+	httpretry.Transport(nil, nil)
 }

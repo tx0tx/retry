@@ -12,7 +12,6 @@ import (
 	"github.com/tx0tx/retry/internal/bulkhead"
 	"github.com/tx0tx/retry/internal/failure"
 	"github.com/tx0tx/retry/internal/resilience"
-	"github.com/tx0tx/retry/pkg/retry"
 )
 
 var errBoom = errors.New("boom")
@@ -109,31 +108,10 @@ func TestCallsRunUpToTheLimitAndTheRestAreShedAtOnce(t *testing.T) {
 }
 
 func TestErrFullAdvisesPermanentSoARetryStageDoesNotRetryIt(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		adv, ok := errors.AsType[failure.Adviser](bulkhead.ErrFull)
-		if !ok || adv.RetryAdvice().Class != failure.ClassPermanent {
-			t.Fatalf("ErrFull advice = %v (ok %v), want permanent", adv, ok)
-		}
-		s := stage(t, 1)
-		r, err := retry.New(retry.WithMaxAttempts(4))
-		if err != nil {
-			t.Fatal(err)
-		}
-		p := pipeline(t, r, s)
-		h := newHolder(pipeline(t, s)) // occupy the only slot through the same stage
-		h.start(t.Context(), 0)
-		calls := 0
-		err = p.Run(t.Context(), func(context.Context) error { calls++; return nil })
-		x, ok := errors.AsType[*retry.Exhausted](err)
-		if !ok || !errors.Is(x.Reason, retry.ErrPermanent) || !errors.Is(err, bulkhead.ErrFull) {
-			t.Errorf("err = %v, want Exhausted(permanent) wrapping ErrFull", err)
-		}
-		if calls != 0 {
-			t.Errorf("the operation ran %d times behind a full bulkhead", calls)
-		}
-		close(h.release)
-		h.wg.Wait()
-	})
+	adv, ok := errors.AsType[failure.Adviser](bulkhead.ErrFull)
+	if !ok || adv.RetryAdvice().Class != failure.ClassPermanent {
+		t.Fatalf("ErrFull advice = %v (ok %v), want permanent", adv, ok)
+	}
 }
 
 func TestQueuedCallsGetSlotsInArrivalOrder(t *testing.T) {

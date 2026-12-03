@@ -14,7 +14,7 @@ import (
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 
-	connectretry "github.com/tx0tx/retry/pkg/retryconnect"
+	"github.com/tx0tx/retry/pkg/retryconnect"
 )
 
 // jsonCodec lets the tests send plain Go values over the real Connect protocol without generated code.
@@ -53,7 +53,7 @@ func TestRetryAfterOverTheConnectProtocolIsHonored(t *testing.T) {
 		connecthttp.Mount(mux, server, opts...)
 		srv := httptest.NewTestServer(t, mux)
 
-		c := connect.NewClient(connecthttp.NewTransport(srv.Client(), srv.URL, opts...), connectretry.ClientInterceptor(pipeline(t)))
+		c := connect.NewClient(connecthttp.NewTransport(srv.Client(), srv.URL, opts...), retryconnect.Interceptor(policy()))
 		req, res := "world", ""
 		start := time.Now()
 		if err := c.CallUnary(t.Context(), unary, &req, &res); err != nil {

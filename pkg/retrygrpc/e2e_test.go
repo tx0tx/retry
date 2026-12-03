@@ -14,7 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
-	grpcretry "github.com/tx0tx/retry/pkg/retrygrpc"
+	"github.com/tx0tx/retry/pkg/retrygrpc"
 )
 
 // flaky is a health server whose Check fails with the scripted errors first, setting the scripted trailers.
@@ -30,7 +30,7 @@ func (f *flaky) Check(ctx context.Context, _ *grpc_health_v1.HealthCheckRequest)
 	md, _ := metadata.FromIncomingContext(ctx)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.seen = append(f.seen, firstOf(md.Get(grpcretry.AttemptsKey)))
+	f.seen = append(f.seen, firstOf(md.Get(retrygrpc.AttemptsKey)))
 	n := len(f.seen) - 1
 	if n < len(f.failures) {
 		_ = grpc.SetTrailer(ctx, f.trailers[n])
@@ -69,7 +69,7 @@ func TestServerPushbackTrailerReachesTheInterceptorOverTheWire(t *testing.T) {
 		failures: []error{status.Error(codes.Unavailable, "busy"), status.Error(codes.Unavailable, "busy")},
 		trailers: []metadata.MD{pushback("2"), pushback("3")},
 	}
-	c := dial(t, srv, grpc.WithUnaryInterceptor(grpcretry.UnaryClientInterceptor(pipeline(t))))
+	c := dial(t, srv, grpc.WithUnaryInterceptor(retrygrpc.UnaryClient(policy())))
 	resp, err := c.Check(t.Context(), &grpc_health_v1.HealthCheckRequest{})
 	if err != nil || resp.GetStatus() != grpc_health_v1.HealthCheckResponse_SERVING {
 		t.Fatalf("Check = (%v, %v), want SERVING after retries", resp, err)
@@ -84,7 +84,7 @@ func TestServerPushbackThatForbidsRetryStopsOverTheWire(t *testing.T) {
 		failures: []error{status.Error(codes.Unavailable, "overloaded")},
 		trailers: []metadata.MD{pushback("-1")},
 	}
-	c := dial(t, srv, grpc.WithUnaryInterceptor(grpcretry.UnaryClientInterceptor(pipeline(t))))
+	c := dial(t, srv, grpc.WithUnaryInterceptor(retrygrpc.UnaryClient(policy())))
 	_, err := c.Check(t.Context(), &grpc_health_v1.HealthCheckRequest{})
 	if status.Code(err) != codes.Unavailable || len(srv.seen) != 1 {
 		t.Errorf("err=%v after %d calls, want UNAVAILABLE after 1", err, len(srv.seen))

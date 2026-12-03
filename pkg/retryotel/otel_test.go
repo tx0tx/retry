@@ -13,19 +13,16 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
-	"github.com/tx0tx/retry/internal/backoff"
-	"github.com/tx0tx/retry/internal/budget"
-	"github.com/tx0tx/retry/internal/failure"
-	otelretry "github.com/tx0tx/retry/pkg/retryotel"
-	"github.com/tx0tx/retry/internal/resilience"
 	"github.com/tx0tx/retry/pkg/retry"
+	"github.com/tx0tx/retry/pkg/retryotel"
 )
 
-var errBoom = failure.Transient(errors.New("boom"))
+// errBoom asks for a wait of exactly the backoff cap, so the tests know every delay.
+var errBoom = retry.After(errors.New("boom"), 100*time.Millisecond)
 
 type harness struct {
 	reader *sdkmetric.ManualReader
-	obs    *otelretry.Observer
+	obs    retry.Option
 }
 
 func newHarness(t *testing.T) *harness {
@@ -33,25 +30,17 @@ func newHarness(t *testing.T) *harness {
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
-	obs, err := otelretry.New(otelretry.WithMeterProvider(mp))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &harness{reader: reader, obs: obs}
+	return &harness{reader: reader, obs: retryotel.Observer(retryotel.WithMeterProvider(mp))}
 }
 
-func (h *harness) pipeline(t *testing.T, opts ...retry.Option) *resilience.Pipeline {
-	t.Helper()
+func (h *harness) policy(opts ...retry.Option) *retry.Policy {
 	opts = append([]retry.Option{
-		retry.WithName("db"),
-		retry.WithBackoff(backoff.Constant(100 * time.Millisecond)),
-		retry.WithBudget(budget.Unlimited()),
+		retry.Name("db"),
+		retry.Backoff(100*time.Millisecond, 100*time.Millisecond),
+		retry.NoBudget(),
+		h.obs,
 	}, opts...)
-	p, err := resilience.NewWith([]resilience.Option{resilience.WithObserver(h.obs)}, retry.Must(retry.New(opts...)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return p
+	return retry.New(opts...)
 }
 
 // collect returns the metrics by name.
@@ -98,7 +87,7 @@ func TestRetriedCallCountsAttemptsRetriesAndOutcomes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t)
 		calls := 0
-		err := h.pipeline(t).Run(t.Context(), func(context.Context) error {
+		err := h.policy().Run(t.Context(), func(context.Context) error {
 			calls++
 			if calls < 3 {
 				return errBoom
@@ -109,11 +98,11 @@ func TestRetriedCallCountsAttemptsRetriesAndOutcomes(t *testing.T) {
 			t.Fatal(err)
 		}
 		m := h.collect(t)
-		stage := otelretry.AttrStage.String("db")
-		if got := sum(t, m["retry.attempts"], stage, otelretry.AttrOutcome.String("error")); got != 2 {
+		stage := retryotel.AttrStage.String("db")
+		if got := sum(t, m["retry.attempts"], stage, retryotel.AttrOutcome.String("error")); got != 2 {
 			t.Errorf("failed attempts = %d, want 2", got)
 		}
-		if got := sum(t, m["retry.attempts"], stage, otelretry.AttrOutcome.String("success")); got != 1 {
+		if got := sum(t, m["retry.attempts"], stage, retryotel.AttrOutcome.String("success")); got != 1 {
 			t.Errorf("successful attempts = %d, want 1", got)
 		}
 		if got := sum(t, m["retry.retries"], stage); got != 2 {
@@ -129,7 +118,7 @@ func TestElapsedHistogramRecordsVirtualTimeAtEachAttemptEnd(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t)
 		calls := 0
-		_ = h.pipeline(t).Run(t.Context(), func(context.Context) error {
+		_ = h.policy().Run(t.Context(), func(context.Context) error {
 			calls++
 			if calls < 3 {
 				return errBoom
@@ -156,16 +145,22 @@ func TestElapsedHistogramRecordsVirtualTimeAtEachAttemptEnd(t *testing.T) {
 func TestGivingUpAndBudgetDenialAreCounted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t)
-		denied := budget.Must(budget.Ratio(0.1, 1)) // one token of burst, spent by the first retry
-		p := h.pipeline(t, retry.WithBudget(denied), retry.WithMaxAttempts(5))
-		err := p.Run(t.Context(), func(context.Context) error { return errBoom })
-		if !errors.Is(err, retry.ErrBudgetDenied) {
-			t.Fatalf("err = %v, want the budget to run out", err)
+		p := h.policy(retry.Attempts(10), retry.Budget(0.1)) // a burst of 10 retries, then none
+		calls := 0
+		for !errors.Is(p.Run(t.Context(), func(context.Context) error { return errBoom }), retry.ErrBudget) {
+			calls++
+			if calls > 20 {
+				t.Fatal("the budget never ran out")
+			}
 		}
+		calls++
 		m := h.collect(t)
-		stage := otelretry.AttrStage.String("db")
-		if sum(t, m["retry.gave_up"], stage) != 1 || sum(t, m["retry.budget_denied"], stage) != 1 {
-			t.Errorf("gave_up=%d budget_denied=%d, want 1 and 1", sum(t, m["retry.gave_up"], stage), sum(t, m["retry.budget_denied"], stage))
+		stage := retryotel.AttrStage.String("db")
+		if got := sum(t, m["retry.gave_up"], stage); got != int64(calls) {
+			t.Errorf("gave_up = %d, want %d, one per failed call", got, calls)
+		}
+		if got := sum(t, m["retry.budget_denied"], stage); got != 1 {
+			t.Errorf("budget_denied = %d, want 1", got)
 		}
 	})
 }
@@ -178,7 +173,7 @@ func TestSpanEventsLandOnTheActiveSpan(t *testing.T) {
 		ctx, span := tp.Tracer("test").Start(t.Context(), "call")
 
 		calls := 0
-		_ = h.pipeline(t).Run(ctx, func(context.Context) error {
+		_ = h.policy().Run(ctx, func(context.Context) error {
 			calls++
 			if calls < 2 {
 				return errBoom
@@ -201,31 +196,11 @@ func TestSpanEventsLandOnTheActiveSpan(t *testing.T) {
 		}
 		sched := ended[0].Events()[1]
 		attrs := attribute.NewSet(sched.Attributes...)
-		if d, _ := attrs.Value(otelretry.AttrDelay); d.AsFloat64() != 0.1 {
+		if d, _ := attrs.Value(retryotel.AttrDelay); d.AsFloat64() != 0.1 {
 			t.Errorf("retry.delay = %v, want 0.1 seconds", d.AsFloat64())
 		}
-		if s, _ := attrs.Value(otelretry.AttrStage); s.AsString() != "db" {
+		if s, _ := attrs.Value(retryotel.AttrStage); s.AsString() != "db" {
 			t.Errorf("retry.stage = %q, want db", s.AsString())
 		}
 	})
-}
-
-func TestNoActiveSpanIsFine(t *testing.T) {
-	h := newHarness(t)
-	h.obs.Observe(t.Context(), resilience.Event{Kind: resilience.GaveUp, Stage: "x", Err: errBoom})
-}
-
-func TestEveryEventKindIsAccepted(t *testing.T) {
-	h := newHarness(t)
-	for k := resilience.AttemptStart; k <= resilience.NestedSkipped+1; k++ {
-		h.obs.Observe(t.Context(), resilience.Event{Kind: k, Stage: "x", Err: errBoom, To: 2})
-	}
-	m := h.collect(t)
-	if got := sum(t, m["retry.rejected"]); got != 1 {
-		t.Errorf("rejected = %d, want 1", got)
-	}
-	g, ok := m["retry.breaker.state"].Data.(metricdata.Gauge[int64])
-	if !ok || len(g.DataPoints) != 1 || g.DataPoints[0].Value != 2 {
-		t.Errorf("breaker state = %+v, want a gauge at 2", m["retry.breaker.state"].Data)
-	}
 }

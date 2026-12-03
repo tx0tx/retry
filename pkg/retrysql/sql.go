@@ -14,8 +14,7 @@ import (
 	"database/sql"
 	"errors"
 
-	"github.com/tx0tx/retry/internal/failure"
-	"github.com/tx0tx/retry/internal/resilience"
+	"github.com/tx0tx/retry/pkg/retry"
 )
 
 // SQLSTATE values of a transaction the database rolled back and that is safe to run again.
@@ -34,7 +33,8 @@ type sqlStater interface {
 	SQLState() string
 }
 
-// Retryable reports whether err carries a SQLSTATE that says the transaction can be run again.
+// Retryable reports whether err carries a SQLSTATE that says the transaction can be run again. It fits
+// retry.If for operations that talk to the database without Tx.
 func Retryable(err error) bool {
 	if st, ok := errors.AsType[sqlStater](err); ok {
 		switch st.SQLState() {
@@ -45,23 +45,14 @@ func Retryable(err error) bool {
 	return false
 }
 
-// Classify is a failure.Classifier for use with retry.WithClassifier: serialization failures and deadlocks
-// are Transient, everything else is left to failure.Default.
-func Classify(err error) failure.Advice {
-	if Retryable(err) {
-		return failure.Advice{Class: failure.ClassTransient}
-	}
-	return failure.Default(err)
-}
-
-// Tx runs fn inside a transaction through p: it begins, calls fn, and commits, and on an error rolls back.
-// When the failure is Retryable the pipeline may run the whole thing again, so fn must be safe to repeat and
-// must not keep results from an earlier attempt. Any other error is returned as is and stops the retry
-// stage, including a failed commit with an unknown outcome. A panic in fn rolls back and propagates.
-func Tx(ctx context.Context, db Beginner, p *resilience.Pipeline, opts *sql.TxOptions,
+// Tx runs fn inside a transaction through api: it begins, calls fn, and commits, and on an error rolls back.
+// When the failure is Retryable the policy may run the whole thing again, so fn must be safe to repeat and
+// must not keep results from an earlier attempt. Any other error is returned as is and stops the retry,
+// including a failed commit with an unknown outcome. A panic in fn rolls back and propagates.
+func Tx(ctx context.Context, api *retry.Policy, db Beginner, opts *sql.TxOptions,
 	fn func(ctx context.Context, tx *sql.Tx) error,
 ) error {
-	return p.Run(ctx, func(ctx context.Context) error {
+	return api.Run(ctx, func(ctx context.Context) error {
 		return mark(once(ctx, db, opts, fn))
 	})
 }
@@ -87,8 +78,8 @@ func once(ctx context.Context, db Beginner, opts *sql.TxOptions, fn func(context
 }
 
 func mark(err error) error {
-	if err != nil && Retryable(err) {
-		return failure.Transient(err)
+	if err != nil && !Retryable(err) {
+		return retry.Permanent(err)
 	}
 	return err
 }

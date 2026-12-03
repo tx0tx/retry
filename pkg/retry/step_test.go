@@ -20,13 +20,13 @@ func FuzzDelayCombinesBackoffAndAdvice(f *testing.F) {
 		if maxHinted <= 0 {
 			t.Skip()
 		}
-		s := &Stage{backoff: backoff.Constant(time.Duration(base)), maxHinted: time.Duration(maxHinted)}
+		s := &stage{backoff: backoff.Constant(time.Duration(base)), maxHinted: time.Duration(maxHinted)}
 		adv := failure.Advice{Class: failure.ClassThrottled, After: time.Duration(after), Exact: exact}
 		d, err := s.delay(adv, 0, 0)
 		switch {
 		case after > maxHinted:
-			if !errors.Is(err, ErrHintTooLong) {
-				t.Fatalf("hint %d over limit %d: err = %v, want ErrHintTooLong", after, maxHinted, err)
+			if !errors.Is(err, errHintTooLong) {
+				t.Fatalf("hint %d over limit %d: err = %v, want errHintTooLong", after, maxHinted, err)
 			}
 		case err != nil:
 			t.Fatalf("unexpected error %v", err)
@@ -48,7 +48,7 @@ func FuzzExhaustedHistoryIsBounded(f *testing.F) {
 		for i := range n {
 			e.record(errors.New(string(rune('a' + i%26))))
 		}
-		e.Attempts = int(n)
+		e.attempts = int(n)
 		count, prev := 0, 0
 		for attempt := range e.History() {
 			count++

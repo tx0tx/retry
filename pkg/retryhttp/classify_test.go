@@ -1,4 +1,4 @@
-package retryhttp_test
+package retryhttp
 
 import (
 	"math"
@@ -7,8 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tx0tx/retry/internal/failure"
-	httpretry "github.com/tx0tx/retry/pkg/retryhttp"
+	"context"
+	"errors"
+	"testing/synctest"
+
+	"github.com/tx0tx/retry/pkg/retry"
 )
 
 var epoch = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
@@ -25,9 +28,9 @@ func TestRetryAfterParsesSecondsAndDates(t *testing.T) {
 		{"padded", "  7 ", 7 * time.Second, true},
 		{"date in the future", epoch.Add(90 * time.Second).Format(http.TimeFormat), 90 * time.Second, true},
 		{"date in the past", epoch.Add(-time.Hour).Format(http.TimeFormat), 0, true},
-		{"seconds above the cap", "99999999", httpretry.MaxRetryAfter, true},
-		{"seconds overflowing int64", "99999999999999999999999999", httpretry.MaxRetryAfter, true},
-		{"date above the cap", epoch.Add(48 * time.Hour).Format(http.TimeFormat), httpretry.MaxRetryAfter, true},
+		{"seconds above the cap", "99999999", maxRetryAfter, true},
+		{"seconds overflowing int64", "99999999999999999999999999", maxRetryAfter, true},
+		{"date above the cap", epoch.Add(48 * time.Hour).Format(http.TimeFormat), maxRetryAfter, true},
 		{"negative", "-5", 0, false},
 		{"fraction", "1.5", 0, false},
 		{"empty", "", 0, false},
@@ -35,7 +38,7 @@ func TestRetryAfterParsesSecondsAndDates(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ok := httpretry.RetryAfter(tt.value, epoch)
+			got, ok := RetryAfter(tt.value, epoch)
 			if got != tt.want || ok != tt.ok {
 				t.Errorf("RetryAfter(%q) = (%v, %v), want (%v, %v)", tt.value, got, ok, tt.want, tt.ok)
 			}
@@ -48,9 +51,9 @@ func FuzzRetryAfterIsBoundedAndNeverPanics(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, value string) {
-		d, ok := httpretry.RetryAfter(value, epoch)
-		if d < 0 || d > httpretry.MaxRetryAfter {
-			t.Fatalf("RetryAfter(%q) = %v, outside [0, %v]", value, d, httpretry.MaxRetryAfter)
+		d, ok := RetryAfter(value, epoch)
+		if d < 0 || d > maxRetryAfter {
+			t.Fatalf("RetryAfter(%q) = %v, outside [0, %v]", value, d, maxRetryAfter)
 		}
 		if !ok && d != 0 {
 			t.Fatalf("RetryAfter(%q) = %v with ok=false", value, d)
@@ -58,26 +61,27 @@ func FuzzRetryAfterIsBoundedAndNeverPanics(f *testing.F) {
 	})
 }
 
-func TestStatusAdviceMapsStatusesToClasses(t *testing.T) {
+func TestRetryableStatusMapsStatusesToRetries(t *testing.T) {
 	tests := []struct {
 		code       int
 		retryAfter string
-		want       failure.Advice
+		retried    bool
+		wantWait   time.Duration // the floor the error asks for; zero when none
 	}{
-		{200, "", failure.Advice{}},
-		{404, "", failure.Advice{}},
-		{501, "", failure.Advice{}},
-		{408, "", failure.Advice{Class: failure.ClassTransient}},
-		{500, "", failure.Advice{Class: failure.ClassTransient}},
-		{502, "", failure.Advice{Class: failure.ClassTransient}},
-		{504, "", failure.Advice{Class: failure.ClassTransient}},
-		{429, "", failure.Advice{Class: failure.ClassThrottled}},
-		{503, "", failure.Advice{Class: failure.ClassThrottled}},
-		{429, "5", failure.Advice{Class: failure.ClassThrottled, After: 5 * time.Second}},
-		{503, "5", failure.Advice{Class: failure.ClassThrottled, After: 5 * time.Second}},
-		{502, "1", failure.Advice{Class: failure.ClassTransient, After: time.Second}},
-		{503, "-3", failure.Advice{Class: failure.ClassThrottled}},
-		{200, "5", failure.Advice{}},
+		{200, "", false, 0},
+		{404, "", false, 0},
+		{501, "", false, 0},
+		{408, "", true, 0},
+		{500, "", true, 0},
+		{502, "", true, 0},
+		{504, "", true, 0},
+		{429, "", true, 0},
+		{503, "", true, 0},
+		{429, "5", true, 5 * time.Second},
+		{503, "5", true, 5 * time.Second},
+		{502, "1", true, time.Second},
+		{503, "-3", true, 0},
+		{200, "5", false, 0},
 	}
 	for _, tt := range tests {
 		t.Run(strconv.Itoa(tt.code)+"/"+tt.retryAfter, func(t *testing.T) {
@@ -85,11 +89,43 @@ func TestStatusAdviceMapsStatusesToClasses(t *testing.T) {
 			if tt.retryAfter != "" {
 				resp.Header.Set("Retry-After", tt.retryAfter)
 			}
-			if got := httpretry.StatusAdvice(resp, epoch); got != tt.want {
-				t.Errorf("StatusAdvice = %+v, want %+v", got, tt.want)
+			err := retryableStatus(resp, epoch)
+			if (err != nil) != tt.retried {
+				t.Fatalf("retryableStatus = %v, want an error: %v", err, tt.retried)
+			}
+			if err == nil {
+				return
+			}
+			if se, ok := errors.AsType[*statusError](err); !ok || se.code != tt.code {
+				t.Errorf("error %v does not carry the status %d", err, tt.code)
+			}
+			got := waitOf(t, err)
+			if got < tt.wantWait || got > tt.wantWait+time.Millisecond { // the backoff adds at most a nanosecond
+				t.Errorf("wait = %v, want %v", got, tt.wantWait)
 			}
 		})
 	}
+}
+
+// waitOf measures the floor on the wait that err asks for, through the public API: the time a policy with
+// a negligible backoff waits before the second attempt.
+func waitOf(t *testing.T, err error) time.Duration {
+	t.Helper()
+	var wait time.Duration
+	synctest.Test(t, func(t *testing.T) {
+		api := retry.New(retry.Backoff(time.Nanosecond, time.Nanosecond), retry.NoBudget())
+		start := time.Now()
+		calls := 0
+		_ = api.Run(t.Context(), func(context.Context) error {
+			calls++
+			if calls == 1 {
+				return err
+			}
+			wait = time.Since(start)
+			return nil
+		})
+	})
+	return wait
 }
 
 func TestIdempotentFollowsRFC9110AndTheIdempotencyKey(t *testing.T) {
@@ -117,7 +153,7 @@ func TestIdempotentFollowsRFC9110AndTheIdempotencyKey(t *testing.T) {
 			if tt.key != "" {
 				req.Header.Set("Idempotency-Key", tt.key)
 			}
-			if got := httpretry.Idempotent(req); got != tt.want {
+			if got := Idempotent(req); got != tt.want {
 				t.Errorf("Idempotent(%s, key=%q) = %v, want %v", tt.method, tt.key, got, tt.want)
 			}
 		})
