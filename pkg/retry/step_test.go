@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tx0tx/retry/pkg/backoff"
-	"github.com/tx0tx/retry/pkg/failure"
+	"github.com/tx0tx/retry/internal/backoff"
+	"github.com/tx0tx/retry/internal/failure"
 )
 
 // FuzzDelayCombinesBackoffAndAdvice checks the pure delay step: never negative; at least the hint unless the

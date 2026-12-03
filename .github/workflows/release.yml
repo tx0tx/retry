@@ -28,7 +28,7 @@ jobs:
       # Manifest mode, one package per Go module. The adapter modules are listed before their go.mod files exist;
       # they tag as pkg/<path>/vX.Y.Z (the Go submodule tag form) and the root package excludes their paths.
       # Every module starts at 0.5.0.
-      config-overrides: '{"include-component-in-tag":false,"initial-version":"0.5.0","packages":{".":{"exclude-paths":["pkg/transport/grpc","pkg/transport/connect","pkg/observe/otel"]},"pkg/transport/grpc":{"component":"pkg/transport/grpc","include-component-in-tag":true,"tag-separator":"/"},"pkg/transport/connect":{"component":"pkg/transport/connect","include-component-in-tag":true,"tag-separator":"/"},"pkg/observe/otel":{"component":"pkg/observe/otel","include-component-in-tag":true,"tag-separator":"/"}}}'
+      config-overrides: '{"include-component-in-tag":false,"initial-version":"0.5.0","packages":{".":{"exclude-paths":["pkg/retrygrpc","pkg/retryconnect","pkg/retryotel"]},"pkg/retrygrpc":{"component":"pkg/retrygrpc","include-component-in-tag":true,"tag-separator":"/"},"pkg/retryconnect":{"component":"pkg/retryconnect","include-component-in-tag":true,"tag-separator":"/"},"pkg/retryotel":{"component":"pkg/retryotel","include-component-in-tag":true,"tag-separator":"/"}}}'
       check-commits: false # ci.yml's commits job checks them
       app-client-id: ${{ vars.APP_CLIENT_ID }}
     secrets:

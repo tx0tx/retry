@@ -15,8 +15,8 @@ import (
 	"context"
 	"time"
 
-	"github.com/tx0tx/retry/pkg/backoff"
-	"github.com/tx0tx/retry/pkg/resilience"
+	"github.com/tx0tx/retry/internal/backoff"
+	"github.com/tx0tx/retry/internal/resilience"
 	"github.com/tx0tx/retry/pkg/retry"
 )
 

@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tx0tx/retry/pkg/backoff"
-	"github.com/tx0tx/retry/pkg/budget"
-	"github.com/tx0tx/retry/pkg/failure"
-	"github.com/tx0tx/retry/pkg/resilience"
+	"github.com/tx0tx/retry/internal/backoff"
+	"github.com/tx0tx/retry/internal/budget"
+	"github.com/tx0tx/retry/internal/failure"
+	"github.com/tx0tx/retry/internal/resilience"
 )
 
 const (

@@ -8,7 +8,7 @@ FUZZTIME              ?= 10s
 BENCHTIME             ?= 1s
 # The root module plus the adapter modules that carry third-party dependencies (go.work ties them together
 # for local development; consumers never need it). Keep in step with release-please-config.json.
-ADAPTER_MODULES       := pkg/transport/grpc pkg/transport/connect pkg/observe/otel
+ADAPTER_MODULES       := pkg/retrygrpc pkg/retryconnect pkg/retryotel
 MODULES               := . $(ADAPTER_MODULES)
 
 .PHONY: help test lint lint-fix fuzz bench check-deps check-modules check-sleep ci tools
