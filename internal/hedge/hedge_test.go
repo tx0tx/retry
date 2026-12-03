@@ -16,7 +16,6 @@ import (
 	"github.com/tx0tx/retry/internal/failure"
 	"github.com/tx0tx/retry/internal/hedge"
 	"github.com/tx0tx/retry/internal/resilience"
-	"github.com/tx0tx/retry/pkg/retry"
 )
 
 var (
@@ -438,54 +437,6 @@ func TestALoserCanceledByTheHedgeIsNotAFailureForABreakerInsideIt(t *testing.T) 
 			t.Errorf("breaker State = %v, want closed: hedge losers are not backend failures", got)
 		}
 	})
-}
-
-func TestARetryStageInsideTheHedgeMakesASingleAttempt(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		r, err := retry.New(retry.WithMaxAttempts(3))
-		if err != nil {
-			t.Fatal(err)
-		}
-		p := pipeline(t, stage(t, hedge.Fixed(time.Hour)), r)
-		calls := 0
-		err = p.Run(t.Context(), func(context.Context) error { calls++; return errTransient })
-		if calls != 2 {
-			t.Errorf("the operation ran %d times, want 2: the hedge's two attempts, each single-shot through the nested retry", calls)
-		}
-		if err == nil {
-			t.Error("want the failure back")
-		}
-	})
-}
-
-func TestPipelineEnforcesTheStackingBound(t *testing.T) {
-	r3 := func() *retry.Stage { return retry.Must(retry.New(retry.WithMaxAttempts(3))) }
-	r2 := func() *retry.Stage { return retry.Must(retry.New(retry.WithMaxAttempts(2))) }
-	h := func(n int) *hedge.Stage { return stage(t, hedge.Fixed(time.Second), hedge.WithMaxAttempts(n)) }
-	tests := []struct {
-		name    string
-		stages  []resilience.Stage
-		opts    []resilience.Option
-		wantErr bool
-		wantMax int
-	}{
-		{"hedge of 2 inside retry of 3 is 6", []resilience.Stage{r3(), h(2)}, nil, false, 6},
-		{"retry of 2 outside hedge of 3 is 6", []resilience.Stage{r2(), h(3)}, nil, false, 6},
-		{"hedge of 3 with retry of 3 is 9 and refused", []resilience.Stage{r3(), h(3)}, nil, true, 0},
-		{"the refusal can be overridden explicitly", []resilience.Stage{r3(), h(3)}, []resilience.Option{resilience.AllowStacking()}, false, 9},
-		{"a hedge alone is its own cap", []resilience.Stage{h(3)}, nil, false, 3},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			p, err := resilience.NewWith(tt.opts, tt.stages...)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("New err = %v, want error: %v", err, tt.wantErr)
-			}
-			if err == nil && p.MaxAttempts() != tt.wantMax {
-				t.Errorf("MaxAttempts = %d, want %d", p.MaxAttempts(), tt.wantMax)
-			}
-		})
-	}
 }
 
 func TestNewRequiresABudgetAndAnIdempotencyDeclaration(t *testing.T) {

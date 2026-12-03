@@ -1,4 +1,4 @@
-package retry_test
+package retry
 
 import (
 	"context"
@@ -9,7 +9,6 @@ import (
 	"github.com/tx0tx/retry/internal/budget"
 	"github.com/tx0tx/retry/internal/failure"
 	"github.com/tx0tx/retry/internal/resilience"
-	"github.com/tx0tx/retry/pkg/retry"
 )
 
 func ok(context.Context) error { return nil }
@@ -18,7 +17,7 @@ func okValue(context.Context) (int, error) { return 1, nil }
 
 // C1: a successful first attempt costs nothing for Run and at most one allocation for Do[T].
 func TestAllocationsOnTheSuccessPath(t *testing.T) {
-	p := pipeline(t, stage(t))
+	p := pipeline(t, mkStage(t))
 	ctx := context.Background()
 
 	if got := testing.AllocsPerRun(200, func() { _ = p.Run(ctx, ok) }); got != 0 {
@@ -31,7 +30,7 @@ func TestAllocationsOnTheSuccessPath(t *testing.T) {
 
 // C2: extra attempts cost nothing. Zero delay means no timer; the failing error is built once.
 func TestAllocationsPerExtraAttempt(t *testing.T) {
-	s := stage(t, retry.WithBackoff(backoff.Constant(0)), retry.WithBudget(budget.Unlimited()), retry.WithMaxAttempts(5))
+	s := mkStage(t, withBackoff(backoff.Constant(0)), withBudget(budget.Unlimited()), Attempts(5))
 	p := pipeline(t, s)
 	ctx := context.Background()
 	measure := func(failures int) float64 {
@@ -56,7 +55,7 @@ func TestAllocationsPerExtraAttempt(t *testing.T) {
 
 // The failure path allocates the Exhausted error once and nothing else.
 func TestAllocationsOnGivingUp(t *testing.T) {
-	p := pipeline(t, stage(t, retry.WithBackoff(backoff.Constant(0)), retry.WithBudget(budget.Unlimited())))
+	p := pipeline(t, mkStage(t, withBackoff(backoff.Constant(0)), withBudget(budget.Unlimited())))
 	ctx := context.Background()
 	fail := func(context.Context) error { return errTransient }
 	if got := testing.AllocsPerRun(200, func() { _ = p.Run(ctx, fail) }); got > 1 {
@@ -67,7 +66,7 @@ func TestAllocationsOnGivingUp(t *testing.T) {
 // With an observer attached, emitting an event allocates nothing.
 func TestObservedSuccessDoesNotAllocate(t *testing.T) {
 	var n atomic.Int64
-	p, err := resilience.NewWith([]resilience.Option{resilience.WithObserver(countObserver{&n})}, stage(t))
+	p, err := resilience.NewWith([]resilience.Option{resilience.WithObserver(countObserver{&n})}, mkStage(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +84,7 @@ type countObserver struct{ n *atomic.Int64 }
 func (c countObserver) Observe(context.Context, resilience.Event) { c.n.Add(1) }
 
 func BenchmarkRun(b *testing.B) {
-	p := pipeline(b, stage(b))
+	p := pipeline(b, mkStage(b))
 	ctx := context.Background()
 	b.ReportAllocs()
 	for b.Loop() {
@@ -94,7 +93,7 @@ func BenchmarkRun(b *testing.B) {
 }
 
 func BenchmarkDo(b *testing.B) {
-	p := pipeline(b, stage(b))
+	p := pipeline(b, mkStage(b))
 	ctx := context.Background()
 	b.ReportAllocs()
 	for b.Loop() {
@@ -104,7 +103,7 @@ func BenchmarkDo(b *testing.B) {
 
 func BenchmarkRunObserved(b *testing.B) {
 	var n atomic.Int64
-	p, err := resilience.NewWith([]resilience.Option{resilience.WithObserver(countObserver{&n})}, stage(b))
+	p, err := resilience.NewWith([]resilience.Option{resilience.WithObserver(countObserver{&n})}, mkStage(b))
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -116,7 +115,7 @@ func BenchmarkRunObserved(b *testing.B) {
 }
 
 func BenchmarkRunWithRetries(b *testing.B) {
-	p := pipeline(b, stage(b, retry.WithBackoff(backoff.Constant(0)), retry.WithBudget(budget.Unlimited())))
+	p := pipeline(b, mkStage(b, withBackoff(backoff.Constant(0)), withBudget(budget.Unlimited())))
 	ctx := context.Background()
 	b.ReportAllocs()
 	for b.Loop() {
@@ -132,7 +131,7 @@ func BenchmarkRunWithRetries(b *testing.B) {
 }
 
 func BenchmarkRunParallel(b *testing.B) {
-	p := pipeline(b, stage(b))
+	p := pipeline(b, mkStage(b))
 	ctx := context.Background()
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
@@ -153,7 +152,7 @@ func (passthrough) Wrap(next resilience.Op) resilience.Op {
 func (p passthrough) Describe() resilience.Description { return resilience.Description{Kind: p.name} }
 
 func BenchmarkRunPipeline4Stages(b *testing.B) {
-	p := pipeline(b, passthrough{"outer"}, stage(b), passthrough{"a"}, passthrough{"b"})
+	p := pipeline(b, passthrough{"outer"}, mkStage(b), passthrough{"a"}, passthrough{"b"})
 	ctx := context.Background()
 	b.ReportAllocs()
 	for b.Loop() {

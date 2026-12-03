@@ -15,7 +15,6 @@ import (
 	"github.com/tx0tx/retry/internal/breaker"
 	"github.com/tx0tx/retry/internal/failure"
 	"github.com/tx0tx/retry/internal/resilience"
-	"github.com/tx0tx/retry/pkg/retry"
 )
 
 var errBoom = errors.New("boom")
@@ -388,30 +387,6 @@ func TestAPanickingCallReleasesItsProbeSlot(t *testing.T) {
 		}()
 		if err := p.Run(t.Context(), pass); err != nil {
 			t.Errorf("err = %v, want the freed slot to admit another probe", err)
-		}
-	})
-}
-
-func TestRetryOutsideTheBreakerDoesNotRetryIntoIt(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		r, err := retry.New(retry.WithMaxAttempts(5), retry.WithClassifier(func(err error) failure.Advice {
-			if errors.Is(err, errBoom) {
-				return failure.Advice{Class: failure.ClassTransient}
-			}
-			return failure.Default(err)
-		}))
-		if err != nil {
-			t.Fatal(err)
-		}
-		p := pipeline(t, r, stage(t, breaker.WithConsecutiveFailures(2)))
-		calls := 0
-		err = p.Run(t.Context(), func(context.Context) error { calls++; return errBoom })
-		x, ok := errors.AsType[*retry.Exhausted](err)
-		if !ok || !errors.Is(x.Reason, retry.ErrPermanent) || !errors.Is(err, breaker.ErrOpen) {
-			t.Fatalf("err = %v, want an Exhausted(permanent) wrapping ErrOpen", err)
-		}
-		if calls != 2 {
-			t.Errorf("the dependency was called %d times, want 2 before the breaker opened", calls)
 		}
 	})
 }

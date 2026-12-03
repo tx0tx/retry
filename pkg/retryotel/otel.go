@@ -1,8 +1,10 @@
 // Package otelretry reports resilience events to OpenTelemetry: counters and a histogram through the metrics
 // API, and span events on the span that is active in the call's context.
 //
-// The core library never imports OpenTelemetry; this Observer gets the call's context with every event, so
-// the events land on the caller's span without any change to the call path.
+// The core library never imports OpenTelemetry; the observer gets the call's context with every event, so
+// the events land on the caller's span without any change to the call path:
+//
+//	api := retry.New(retry.Name("payments"), retryotel.Observer())
 //
 // Metrics, all with the attribute retry.stage (the stage's name):
 //
@@ -34,7 +36,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/tx0tx/retry/internal/resilience"
+	"github.com/tx0tx/retry/pkg/retry"
 )
 
 const instrumentation = "github.com/tx0tx/retry/pkg/retryotel"
@@ -52,30 +54,39 @@ type config struct {
 	meters metric.MeterProvider
 }
 
-// Option configures an Observer.
+// Option configures Observer.
 type Option func(*config)
 
 // WithMeterProvider sets the provider the instruments come from. The default is the global provider.
 func WithMeterProvider(mp metric.MeterProvider) Option { return func(c *config) { c.meters = mp } }
 
-// Observer is a resilience.Observer that reports to OpenTelemetry. It is safe for concurrent use.
-type Observer struct {
+// observer reports to OpenTelemetry. It is safe for concurrent use.
+type observer struct {
 	attempts, retries, gaveUp, budgetDenied, rejected, hedges, hedgeWins metric.Int64Counter
 	breakerState                                                         metric.Int64Gauge
 	elapsed                                                              metric.Float64Histogram
 }
 
-var _ resilience.Observer = (*Observer)(nil)
+// Observer returns the option that makes a policy report to OpenTelemetry, with the instruments created from
+// the global meter provider unless WithMeterProvider says otherwise. It panics if the instruments cannot be
+// created, which only a misconfigured meter provider causes.
+func Observer(opts ...Option) retry.Option {
+	o, err := newObserver(opts...)
+	if err != nil {
+		panic(err)
+	}
+	return retry.Observe(o.observe)
+}
 
-// New creates the instruments and returns an Observer.
-func New(opts ...Option) (*Observer, error) {
+// newObserver creates the instruments.
+func newObserver(opts ...Option) (*observer, error) {
 	cfg := config{meters: otel.GetMeterProvider()}
 	for _, o := range opts {
 		o(&cfg)
 	}
 	m := cfg.meters.Meter(instrumentation)
 	var (
-		o   Observer
+		o   observer
 		err error
 	)
 	counter := func(dst *metric.Int64Counter, name, unit, desc string) {
@@ -93,23 +104,22 @@ func New(opts ...Option) (*Observer, error) {
 	counter(&o.hedgeWins, "retry.hedge_wins", "{call}", "Calls won by a hedged attempt.")
 	if err == nil {
 		o.breakerState, err = m.Int64Gauge("retry.breaker.state",
-			metric.WithDescription("The state a circuit breaker last moved to."))
+			metric.WithDescription("The state a circuit breaker last moved to: 0 closed, 1 open, 2 half-open."))
 	}
 	if err == nil {
 		o.elapsed, err = m.Float64Histogram("retry.attempt.elapsed", metric.WithUnit("s"),
 			metric.WithDescription("Seconds since the call began, at the end of each attempt."))
 	}
 	if err != nil {
-		return nil, fmt.Errorf("otelretry: create instruments: %w", err)
+		return nil, fmt.Errorf("retryotel.Observer: create instruments: %w", err)
 	}
 	return &o, nil
 }
 
-// Observe implements resilience.Observer.
-func (o *Observer) Observe(ctx context.Context, e resilience.Event) {
+func (o *observer) observe(ctx context.Context, e retry.Event) {
 	stage := AttrStage.String(e.Stage)
 	switch e.Kind {
-	case resilience.AttemptEnd:
+	case "attempt_end":
 		outcome := "success"
 		if e.Err != nil {
 			outcome = "error"
@@ -117,40 +127,42 @@ func (o *Observer) Observe(ctx context.Context, e resilience.Event) {
 		set := metric.WithAttributes(stage, AttrOutcome.String(outcome))
 		o.attempts.Add(ctx, 1, set)
 		o.elapsed.Record(ctx, e.Elapsed.Seconds(), set)
-	case resilience.RetryScheduled:
+	case "retry_scheduled":
 		o.retries.Add(ctx, 1, metric.WithAttributes(stage))
-	case resilience.GaveUp:
+	case "gave_up":
 		o.gaveUp.Add(ctx, 1, metric.WithAttributes(stage))
-	case resilience.BudgetDenied:
+	case "budget_denied":
 		o.budgetDenied.Add(ctx, 1, metric.WithAttributes(stage))
-	case resilience.Rejected:
+	case "rejected":
 		o.rejected.Add(ctx, 1, metric.WithAttributes(stage))
-	case resilience.HedgeLaunched:
+	case "hedge_launched":
 		o.hedges.Add(ctx, 1, metric.WithAttributes(stage))
-	case resilience.HedgeWon:
+	case "hedge_won":
 		o.hedgeWins.Add(ctx, 1, metric.WithAttributes(stage))
-	case resilience.BreakerTransition:
-		o.breakerState.Record(ctx, int64(e.To), metric.WithAttributes(stage))
-	case resilience.AttemptStart, resilience.NestedSkipped:
+	case "breaker_transition":
+		o.breakerState.Record(ctx, breakerStates[e.To], metric.WithAttributes(stage))
 	}
 	addSpanEvent(ctx, e, stage)
 }
 
-func addSpanEvent(ctx context.Context, e resilience.Event, stage attribute.KeyValue) {
+// breakerStates are the values of the retry.breaker.state gauge.
+var breakerStates = map[string]int64{"closed": 0, "open": 1, "half-open": 2}
+
+func addSpanEvent(ctx context.Context, e retry.Event, stage attribute.KeyValue) {
 	span := trace.SpanFromContext(ctx)
 	if !span.IsRecording() {
 		return
 	}
-	if e.Kind == resilience.AttemptStart || (e.Kind == resilience.AttemptEnd && e.Err == nil) {
+	if e.Kind == "attempt_start" || (e.Kind == "attempt_end" && e.Err == nil) {
 		return
 	}
 	attrs := make([]attribute.KeyValue, 0, 4)
-	attrs = append(attrs, stage, AttrAttempt.Int(e.Attempt.Number))
+	attrs = append(attrs, stage, AttrAttempt.Int(e.Attempt))
 	if e.Delay > 0 {
 		attrs = append(attrs, AttrDelay.Float64(e.Delay.Seconds()))
 	}
 	if e.Err != nil {
 		attrs = append(attrs, AttrError.String(e.Err.Error()))
 	}
-	span.AddEvent(e.Kind.String(), trace.WithAttributes(attrs...))
+	span.AddEvent(e.Kind, trace.WithAttributes(attrs...))
 }

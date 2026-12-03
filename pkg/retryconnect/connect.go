@@ -3,11 +3,11 @@
 //
 // A Connect client interceptor wraps the opening of a stream, not the whole call, so to repeat a call the
 // interceptor returns a stream of its own. It holds the single request message back until the response is
-// read, then runs open, send, and the first receive as one attempt of the pipeline. That makes retry
+// read, then runs open, send, and the first receive as one attempt of the policy. That makes retry
 // available for unary and server-streaming procedures, which have exactly one request message, and
 // repeating stops once the first response message has been delivered: a stream the caller has started
 // reading is never replayed. Client-streaming and bidirectional procedures are not repeated; only the
-// opening of the stream goes through the pipeline.
+// opening of the stream goes through the policy.
 //
 // Classification:
 //   - Only codes in the retryable set are repeated; the default is unavailable. Change it with
@@ -17,8 +17,9 @@
 //     or unparseable, no retry (gRFC A6).
 //   - Repeated attempts carry the number of earlier attempts in a request header (WithAttemptHeader).
 //
-// Because the interceptor needs the context after the opening call returns, a per-attempt timeout stage that
-// cancels the attempt context on return also cuts the response short. Bound calls with the call context.
+// Because the interceptor needs the context after the opening call returns, a per-attempt timeout
+// (retry.Timeout) that cancels the attempt context on return also cuts the response short. Bound calls with
+// the call context, and leave retry.Timeout off policies used here.
 package retryconnect
 
 import (
@@ -34,8 +35,8 @@ import (
 	"connectrpc.com/connect/v2"
 
 	"github.com/tx0tx/retry/internal/failure"
-	"github.com/tx0tx/retry/internal/resilience"
-	httpretry "github.com/tx0tx/retry/pkg/retryhttp"
+	"github.com/tx0tx/retry/pkg/retry"
+	"github.com/tx0tx/retry/pkg/retryhttp"
 )
 
 // Header names the interceptor reads from the response.
@@ -44,8 +45,8 @@ const (
 	RetryAfterKey = "Retry-After"
 )
 
-// MaxPushback caps a pushback delay; a server asking for longer is not a transient failure.
-const MaxPushback = time.Hour
+// maxPushback caps a pushback delay; a server asking for longer is not a transient failure.
+const maxPushback = time.Hour
 
 type config struct {
 	retryable []connect.Code
@@ -64,8 +65,12 @@ func WithRetryableCodes(c ...connect.Code) Option {
 // The default is "X-Retry-Attempt"; an empty name sends nothing.
 func WithAttemptHeader(name string) Option { return func(cfg *config) { cfg.header = name } }
 
-// ClientInterceptor returns an interceptor that runs calls through p. Install it with connect.NewClient.
-func ClientInterceptor(p *resilience.Pipeline, opts ...Option) connect.ClientInterceptor {
+// Interceptor returns an interceptor that runs calls through api. Install it with connect.WithInterceptors
+// or connect.NewClient. It panics if api is nil.
+func Interceptor(api *retry.Policy, opts ...Option) connect.ClientInterceptor {
+	if api == nil {
+		panic("retryconnect: nil Policy")
+	}
 	cfg := config{retryable: []connect.Code{connect.CodeUnavailable}, header: "X-Retry-Attempt"}
 	for _, o := range opts {
 		o(&cfg)
@@ -74,10 +79,10 @@ func ClientInterceptor(p *resilience.Pipeline, opts ...Option) connect.ClientInt
 		return func(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
 			if spec.StreamType == connect.StreamTypeUnary || spec.StreamType == connect.StreamTypeServer {
 				callCtx, cancel := context.WithCancel(ctx)
-				return &stream{cfg: &cfg, p: p, next: next, ctx: callCtx, cancel: cancel, spec: spec}, nil
+				return &stream{cfg: &cfg, api: api, next: next, ctx: callCtx, cancel: cancel, spec: spec}, nil
 			}
 			var s connect.ClientStream
-			err := p.RunAttempt(ctx, func(ctx context.Context, a resilience.Attempt) error {
+			err := api.RunAttempt(ctx, func(ctx context.Context, a retry.Attempt) error {
 				cfg.prepare(ctx, a)
 				var err error
 				if s, err = next(ctx, spec); err != nil {
@@ -98,7 +103,7 @@ var errStreamClosed = connect.NewError(connect.CodeCanceled, "stream closed")
 // stream is the client stream of a unary or server-streaming call. Nothing is sent until the first Receive.
 type stream struct {
 	cfg    *config
-	p      *resilience.Pipeline
+	api    *retry.Policy
 	next   connect.ClientFunc
 	ctx    context.Context //nolint:containedctx // the stream's lifetime is the call's
 	cancel context.CancelFunc
@@ -144,7 +149,7 @@ func (s *stream) first(msg any) error {
 		cur    connect.ClientStream
 		recvEr error
 	)
-	err := s.p.RunAttempt(s.ctx, func(ctx context.Context, a resilience.Attempt) error {
+	err := s.api.RunAttempt(s.ctx, func(ctx context.Context, a retry.Attempt) error {
 		s.cfg.prepare(ctx, a)
 		st, err := s.next(ctx, s.spec)
 		if err != nil {
@@ -198,7 +203,7 @@ func (s *stream) Close() error {
 
 // prepare readies the call info for an attempt: the attempt header on a repeat, and no response metadata
 // left over from the attempt before.
-func (cfg *config) prepare(ctx context.Context, a resilience.Attempt) {
+func (cfg *config) prepare(ctx context.Context, a retry.Attempt) {
 	info, ok := connect.CallInfoForClientContext(ctx)
 	if !ok {
 		return
@@ -233,12 +238,12 @@ func (cfg *config) judge(ctx context.Context, err error) error {
 		return &advised{err: err, adv: adv}
 	}
 	info, _ := connect.CallInfoForClientContext(ctx)
-	return &advised{err: err, adv: Classify(err, info, cfg.retryable...)}
+	return &advised{err: err, adv: classify(err, info, cfg.retryable...)}
 }
 
-// Classify advises on a failed call. info is the call's CallInfo, which holds the response headers and
+// classify advises on a failed call. info is the call's CallInfo, which holds the response headers and
 // trailers the delay hints come from; it may be nil. The rules are in the package documentation.
-func Classify(err error, info *connect.CallInfo, retryable ...connect.Code) failure.Advice {
+func classify(err error, info *connect.CallInfo, retryable ...connect.Code) failure.Advice {
 	if err == nil {
 		return failure.Advice{}
 	}
@@ -246,7 +251,7 @@ func Classify(err error, info *connect.CallInfo, retryable ...connect.Code) fail
 		return failure.Advice{Class: failure.ClassPermanent}
 	}
 	if _, ok := errors.AsType[*connect.Error](err); !ok {
-		return failure.Default(err)
+		return failure.Advice{Class: failure.ClassTransient}
 	}
 	if !slices.Contains(retryable, connect.CodeOf(err)) {
 		return failure.Advice{Class: failure.ClassPermanent}
@@ -262,7 +267,7 @@ func Classify(err error, info *connect.CallInfo, retryable ...connect.Code) fail
 		return failure.Advice{Class: failure.ClassThrottled, After: d, Exact: true}
 	}
 	if v, ok := lookup(info, RetryAfterKey); ok {
-		if d, valid := httpretry.RetryAfter(v, time.Now()); valid {
+		if d, valid := retryhttp.RetryAfter(v, time.Now()); valid {
 			return failure.Advice{Class: failure.ClassThrottled, After: d}
 		}
 	}
@@ -286,15 +291,15 @@ func parsePushback(value string) (time.Duration, bool) {
 	ms, err := strconv.ParseInt(value, 10, 64)
 	if err != nil {
 		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(value, "-") {
-			return MaxPushback, true
+			return maxPushback, true
 		}
 		return 0, false
 	}
 	if ms < 0 {
 		return 0, false
 	}
-	if ms >= int64(MaxPushback/time.Millisecond) {
-		return MaxPushback, true
+	if ms >= int64(maxPushback/time.Millisecond) {
+		return maxPushback, true
 	}
 	return max(time.Duration(ms)*time.Millisecond, time.Nanosecond), true
 }

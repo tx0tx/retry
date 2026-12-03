@@ -1,318 +1,195 @@
-// Package retry is the retry stage: it repeats an operation that failed with a retryable error, waiting per a
-// backoff strategy, within a retry budget and the caller's deadline.
-//
-// The defaults are safe: three attempts, exponential backoff from 100ms capped at 10s with full jitter, a
-// budget that keeps retries to about 10% of requests (plus a burst of 10), and only errors that say they are
-// retryable are retried (see package failure). A retry stage that runs inside another one makes a single
-// attempt, because retrying at every layer multiplies load.
 package retry
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"strings"
-	"time"
 
-	"github.com/tx0tx/retry/internal/backoff"
+	"github.com/tx0tx/retry/internal/breaker"
 	"github.com/tx0tx/retry/internal/budget"
+	"github.com/tx0tx/retry/internal/bulkhead"
 	"github.com/tx0tx/retry/internal/failure"
+	"github.com/tx0tx/retry/internal/hedge"
 	"github.com/tx0tx/retry/internal/resilience"
 )
 
-const (
-	defaultMaxAttempts = 3
-	hardMaxAttempts    = 10
-	defaultMaxHinted   = 30 * time.Second
-)
-
-// ErrInvalid is wrapped by every configuration error from this package.
-var ErrInvalid = errors.New("retry: invalid configuration")
-
-// Nested selects what a retry stage does when it runs inside another multiplying stage.
-type Nested uint8
-
-// Nesting modes.
-const (
-	Once  Nested = iota // make one attempt and emit NestedSkipped (the default)
-	Allow               // retry anyway; the worst cases multiply
-)
-
-// Stage is the retry stage. It is immutable and safe for concurrent use; its budget is shared by every call.
-type Stage struct {
-	name        string
-	maxAttempts int
-	backoff     backoff.Backoff
-	classifier  failure.Classifier
-	budget      budget.Budget
-	maxElapsed  time.Duration
-	maxHinted   time.Duration
-	nested      Nested
+// Policy is a configured retry policy: the retry stage with its budget, plus whichever of the timeout,
+// breaker, bulkhead and hedge were asked for. It is immutable and safe for concurrent use, and its budget
+// and breaker state are shared by every call, so build one per dependency at startup and keep it.
+type Policy struct {
+	p *resilience.Pipeline
 }
 
-// Option configures a Stage.
-type Option func(*Stage)
+// defaultPolicy is the policy of Do. Its budget is shared by every caller of Do in the process.
+var defaultPolicy = New()
 
-// WithName names the stage in events. The default is "retry".
-func WithName(name string) Option { return func(s *Stage) { s.name = name } }
-
-// WithMaxAttempts sets the total number of calls including the first, from 1 to 10. The default is 3.
-func WithMaxAttempts(n int) Option { return func(s *Stage) { s.maxAttempts = n } }
-
-// WithBackoff sets the delay strategy. The default is Exponential(100ms, 2).Cap(10s).FullJitter().
-func WithBackoff(b backoff.Backoff) Option { return func(s *Stage) { s.backoff = b } }
-
-// WithClassifier sets how errors are classified. The default is failure.Default.
-func WithClassifier(c failure.Classifier) Option { return func(s *Stage) { s.classifier = c } }
-
-// WithBudget sets the retry budget. The default is a private budget.Ratio(0.1, 10); budget.Unlimited removes
-// the limit.
-func WithBudget(b budget.Budget) Option { return func(s *Stage) { s.budget = b } }
-
-// WithMaxElapsed stops retrying once this much time has passed since the first attempt, counting the wait
-// that would come next. Zero, the default, means no limit.
-func WithMaxElapsed(d time.Duration) Option { return func(s *Stage) { s.maxElapsed = d } }
-
-// WithMaxHinted sets the longest server-provided delay (failure.Advice.After) the stage will wait out; a
-// longer one stops the retry instead of being clamped. The default is 30s.
-func WithMaxHinted(d time.Duration) Option { return func(s *Stage) { s.maxHinted = d } }
-
-// WithNested sets the nesting mode. The default is Once.
-func WithNested(n Nested) Option { return func(s *Stage) { s.nested = n } }
-
-// New builds a retry stage. It returns an error for invalid configuration and never clamps silently.
-func New(opts ...Option) (*Stage, error) {
-	s := &Stage{
-		name:        "retry",
-		maxAttempts: defaultMaxAttempts,
-		backoff:     backoff.Exponential(100*time.Millisecond, 2).Cap(10 * time.Second).FullJitter(),
-		classifier:  failure.Default,
-		maxHinted:   defaultMaxHinted,
+// New builds a policy from options. With none it makes up to three attempts with exponential backoff and full
+// jitter, under a retry budget of 10%, and retries every error except the ending of the caller's context and
+// errors marked with Permanent.
+//
+// New panics with a message that names the offending option if the options are invalid, in the style of
+// regexp.MustCompile: an invalid policy is a bug in the program, found at startup. It never clamps a value
+// silently.
+//
+// A policy that runs inside the operation of another one makes a single attempt, because retrying at every
+// layer multiplies the load on a failing dependency.
+func New(opts ...Option) *Policy {
+	p, err := build(opts)
+	if err != nil {
+		panic("retry.New: " + err.Error())
 	}
+	return p
+}
+
+func build(opts []Option) (*Policy, error) {
+	var c config
 	for _, o := range opts {
-		o(s)
+		if o == nil {
+			c.fail("nil Option")
+			break
+		}
+		o(&c)
 	}
-	if err := s.validate(); err != nil {
+	if c.err != nil {
+		return nil, c.err
+	}
+	stages, err := c.stages()
+	if err != nil {
 		return nil, err
 	}
-	if s.budget == nil {
-		s.budget = budget.Must(budget.Ratio(0.1, 10))
+	var ropts []resilience.Option
+	if len(c.observers) > 0 {
+		ropts = append(ropts, resilience.WithObserver(resilience.Multi(c.observers...)))
 	}
-	return s, nil
-}
-
-// Must returns s, or panics if err is not nil. It is meant for package-level variables.
-func Must(s *Stage, err error) *Stage {
+	if c.stacking {
+		ropts = append(ropts, resilience.AllowStacking())
+	}
+	p, err := resilience.NewWith(ropts, stages...)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("%w", err)
 	}
-	return s
+	return &Policy{p: p}, nil
 }
 
-func (s *Stage) validate() error {
-	switch {
-	case s.maxAttempts < 1 || s.maxAttempts > hardMaxAttempts:
-		return fmt.Errorf("%w: max attempts must be in [1, %d], got %d", ErrInvalid, hardMaxAttempts, s.maxAttempts)
-	case s.maxElapsed < 0:
-		return fmt.Errorf("%w: max elapsed must not be negative, got %v", ErrInvalid, s.maxElapsed)
-	case s.maxHinted <= 0:
-		return fmt.Errorf("%w: max hinted delay must be positive, got %v", ErrInvalid, s.maxHinted)
-	case s.backoff == nil:
-		return fmt.Errorf("%w: backoff is nil", ErrInvalid)
-	case s.classifier == nil:
-		return fmt.Errorf("%w: classifier is nil", ErrInvalid)
-	case s.nested != Once && s.nested != Allow:
-		return fmt.Errorf("%w: unknown nesting mode %d", ErrInvalid, s.nested)
+// stages assembles the pipeline, outermost first: retry, hedge, per-attempt timeout, breaker, bulkhead. The
+// timeout is inside the retry and the hedge, so each attempt gets its own; the breaker is inside it, so every
+// attempt is counted and a queue wait in the bulkhead counts against the attempt.
+func (c *config) stages() ([]resilience.Stage, error) {
+	cls := c.classifier
+	if cls == nil {
+		cls = classify
 	}
-	if v, ok := s.backoff.(backoff.Validator); ok {
-		if err := v.Validate(); err != nil {
-			return fmt.Errorf("%w: %w", ErrInvalid, err)
+	name := func(kind string) string {
+		if c.name == "" {
+			return kind
 		}
+		return c.name + "." + kind
 	}
-	return nil
-}
+	if c.hedgeSet && !c.idemp {
+		return nil, errNeedIdempotent
+	}
+	if c.ratio == 0 {
+		c.ratio = defaultBudgetRatio
+	}
 
-// Describe implements resilience.Stage.
-func (s *Stage) Describe() resilience.Description {
-	var b strings.Builder
-	fmt.Fprintf(&b, "up to %d attempts", s.maxAttempts)
-	if s.maxAttempts > 1 {
-		b.WriteString(", waits (best..worst)")
-		for i, bounds := range backoff.Plan(s.backoff, s.maxAttempts-1) {
-			fmt.Fprintf(&b, " %d:%v..%v", i+1, bounds[0], bounds[1])
+	rs, err := newStage(&config{
+		name: c.name, attempts: c.attempts, backoff: c.backoff, classifier: cls, budget: c.budget,
+		maxElapsed: c.maxElapsed, maxHinted: c.maxHinted, nested: c.nested,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w", err)
+	}
+	stages := []resilience.Stage{rs}
+
+	if c.hedgeSet {
+		hb, err := budget.Ratio(c.ratio, defaultBudgetBurst)
+		if err != nil {
+			return nil, fmt.Errorf("retry.Hedge: %w", err)
 		}
-	}
-	if s.maxElapsed > 0 {
-		fmt.Fprintf(&b, ", max elapsed %v", s.maxElapsed)
-	}
-	if s.nested == Once {
-		b.WriteString(", single attempt when nested")
-	}
-	return resilience.Description{
-		Kind:       "retry",
-		Multiplier: s.maxAttempts,
-		Guarded:    s.nested == Once,
-		Text:       b.String(),
-	}
-}
-
-// Wrap implements resilience.Stage.
-func (s *Stage) Wrap(next resilience.Op) resilience.Op {
-	return func(ctx context.Context, a resilience.Attempt) error { return s.run(ctx, a, next) }
-}
-
-// run is one call through the stage. Nothing here allocates on the success path.
-func (s *Stage) run(ctx context.Context, a resilience.Attempt, next resilience.Op) error {
-	if a.Nested() && s.nested == Once {
-		a.Emit(ctx, resilience.Event{Kind: resilience.NestedSkipped, Stage: s.name})
-		return next(ctx, a)
-	}
-	s.budget.Request()
-	c := call{s: s, start: time.Now()}
-	defer c.stopTimer()
-	a = a.Nest()
-	for retry := 0; ; retry++ {
-		if err := ctx.Err(); err != nil {
-			return s.giveUp(ctx, a, &c, contextReason(err), context.Cause(ctx))
+		hs, err := hedge.New(hedge.Fixed(c.hedge), hedge.WithName(name("hedge")), hedge.WithBudget(hb),
+			hedge.Idempotent(), hedge.WithClassifier(cls))
+		if err != nil {
+			return nil, fmt.Errorf("retry.Hedge: %w", err)
 		}
-		a.Retry, a.Number = retry, retry+1
-		c.emit(ctx, a, resilience.AttemptStart, 0, nil)
-		err := next(ctx, a)
-		c.attempts++
-		c.emit(ctx, a, resilience.AttemptEnd, 0, err)
-		if err == nil {
-			s.budget.Result(true)
-			return nil
+		stages = append(stages, hs)
+	}
+	if c.timeout > 0 {
+		ts, err := resilience.AttemptTimeout(c.timeout)
+		if err != nil {
+			return nil, fmt.Errorf("retry.Timeout: %w", err)
 		}
-		c.ex.record(err)
-		a.Prev = err
-
-		delay, reason := s.plan(ctx, &c, err, retry)
-		if reason != nil {
-			return s.giveUp(ctx, a, &c, reason, nil)
+		stages = append(stages, ts)
+	}
+	if c.breaker != nil {
+		opts := append([]breaker.Option{breaker.WithName(name("breaker")), breaker.WithClassifier(cls)}, c.breaker.opts...)
+		bs, err := breaker.New(opts...)
+		if err != nil {
+			return nil, fmt.Errorf("retry.Breaker: %w", err)
 		}
-		c.emit(ctx, a, resilience.RetryScheduled, delay, err)
-		if !c.wait(ctx, delay) {
-			return s.giveUp(ctx, a, &c, contextReason(ctx.Err()), context.Cause(ctx))
+		stages = append(stages, bs)
+	}
+	if c.bulkhead != nil {
+		opts := append([]bulkhead.Option{bulkhead.WithName(name("bulkhead"))}, c.bulkhead.opts...)
+		bs, err := bulkhead.New(c.bulkhead.limit, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("retry.Bulkhead: %w", err)
 		}
-		c.prevDelay = delay
+		stages = append(stages, bs)
 	}
+	return stages, nil
 }
 
-// plan decides whether another attempt follows err and after what delay. A non-nil reason means stop.
-func (s *Stage) plan(ctx context.Context, c *call, err error, retry int) (time.Duration, error) {
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return 0, contextReason(ctxErr)
-	}
-	adv := s.classifier(err)
-	switch adv.Class {
-	case failure.ClassTransient, failure.ClassThrottled:
-		s.budget.Result(false)
-	case failure.ClassPermanent:
-		return 0, ErrPermanent
-	case failure.ClassUnknown:
-		return 0, ErrUnclassified
-	default: // a Classifier returned a Class this version does not know
-		return 0, ErrUnclassified
-	}
-	if retry+1 >= s.maxAttempts {
-		return 0, ErrMaxAttempts
-	}
-	elapsed := time.Since(c.start)
-	if s.maxElapsed > 0 && elapsed >= s.maxElapsed {
-		return 0, ErrMaxElapsed
-	}
-	delay, reason := s.delay(adv, retry, c.prevDelay)
-	if reason != nil {
-		return 0, reason
-	}
-	if s.maxElapsed > 0 && elapsed+delay > s.maxElapsed {
-		return 0, ErrMaxElapsed
-	}
-	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= delay {
-		return 0, ErrDeadline
-	}
-	if !s.budget.AllowRetry() {
-		return 0, ErrBudgetDenied
-	}
-	return delay, nil
+// errNeedIdempotent is the message of a Hedge without Idempotent.
+var errNeedIdempotent = fmt.Errorf("retry.Hedge: the operation runs twice at once; declare that this is safe with retry.Idempotent()") //nolint:err113,perfsprint // a message for a panic
+
+// retryAll accepts every error; the marks of Permanent and After are applied by failure.FromPredicate.
+func retryAll(error) bool { return true }
+
+// classify is the default classifier: everything is retried unless it is marked otherwise. The ending of the
+// caller's context is handled by the stage before it asks.
+var classify = failure.FromPredicate(retryAll)
+
+// Do calls fn, and calls it again if it fails, under the default policy: up to three attempts with
+// exponential backoff and full jitter, under a retry budget of 10%, retrying every error except the ending
+// of ctx and errors marked with Permanent. It returns the value of the first success, or the zero value and
+// an error that wraps the last error of fn; see Exhausted.
+//
+// The default policy, and with it the retry budget, is shared by every caller of Do in the process, so one
+// failing dependency can use up the retries of the others. For anything that matters, build a policy per
+// dependency with New and call DoWith.
+func Do[T any](ctx context.Context, fn func(ctx context.Context) (T, error)) (T, error) {
+	return DoWith(ctx, defaultPolicy, fn)
 }
 
-// delay combines the backoff with the server's advice: at least After, or exactly After for Exact. After
-// above maxHinted stops the retry.
-func (s *Stage) delay(adv failure.Advice, retry int, prev time.Duration) (time.Duration, error) {
-	d := max(s.backoff.Delay(retry, prev), 0)
-	if adv.After <= 0 {
-		return d, nil
+// DoWith is Do under the policy p, which it panics on if nil.
+func DoWith[T any](ctx context.Context, p *Policy, fn func(ctx context.Context) (T, error)) (T, error) {
+	if p == nil {
+		panic("retry.DoWith: nil Policy")
 	}
-	if adv.After > s.maxHinted {
-		return 0, ErrHintTooLong
-	}
-	if adv.Exact {
-		return adv.After, nil
-	}
-	return max(d, adv.After), nil
+	return p.p.Do(ctx, fn)
 }
 
-func (s *Stage) giveUp(ctx context.Context, a resilience.Attempt, c *call, reason, cause error) error {
-	c.ex.Reason = reason
-	c.ex.Attempts = c.attempts
-	c.ex.Elapsed = time.Since(c.start)
-	c.ex.cause = cause
-	e := c.ex // one allocation, on the failure path only
-	if errors.Is(reason, ErrBudgetDenied) {
-		c.emit(ctx, a, resilience.BudgetDenied, 0, &e)
-	}
-	c.emit(ctx, a, resilience.GaveUp, 0, &e)
-	return &e
+// Run calls fn under the policy, for operations that return only an error. It makes no allocation when the
+// first attempt succeeds.
+func (p *Policy) Run(ctx context.Context, fn func(ctx context.Context) error) error {
+	return p.p.Run(ctx, fn)
 }
 
-func contextReason(err error) error {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return ErrDeadline
-	}
-	return ErrCanceled
+// Attempt describes one call of the operation, for RunAttempt.
+type Attempt struct {
+	Number int   // 1-based, counting retries and hedges in the order they started
+	Retry  int   // 0 for the first call
+	Hedged bool  // true for a speculative parallel attempt
+	Prev   error // the error of the previous attempt; nil for the first
 }
 
-// call is the per-call state; it lives on the caller's stack.
-type call struct {
-	s         *Stage
-	start     time.Time
-	attempts  int
-	prevDelay time.Duration
-	timer     *time.Timer
-	ex        Exhausted
+// RunAttempt is Run for operations that need to know which attempt this is, for example to send the attempt
+// number on the wire. The transport adapters use it.
+func (p *Policy) RunAttempt(ctx context.Context, fn func(ctx context.Context, a Attempt) error) error {
+	return p.p.RunAttempt(ctx, func(ctx context.Context, a resilience.Attempt) error {
+		return fn(ctx, Attempt{Number: a.Number, Retry: a.Retry, Hedged: a.Hedged, Prev: a.Prev})
+	})
 }
 
-// emit reports an event with the time since the call began; unobserved, it does nothing, not even read the clock.
-func (c *call) emit(ctx context.Context, a resilience.Attempt, kind resilience.EventKind, delay time.Duration, err error) {
-	if !a.Observed() {
-		return
-	}
-	a.Emit(ctx, resilience.Event{Kind: kind, Stage: c.s.name, Delay: delay, Err: err, Elapsed: time.Since(c.start)})
-}
-
-// wait sleeps for d on one timer per call (created at the first wait, reset afterwards). It reports false if
-// ctx ended first.
-func (c *call) wait(ctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		return ctx.Err() == nil
-	}
-	if c.timer == nil {
-		c.timer = time.NewTimer(d)
-	} else {
-		c.timer.Reset(d)
-	}
-	select {
-	case <-ctx.Done():
-		return false
-	case <-c.timer.C:
-		return true
-	}
-}
-
-func (c *call) stopTimer() {
-	if c.timer != nil {
-		c.timer.Stop()
-	}
-}
+// Explain describes the stages of the policy and the worst-case number of calls per operation, without
+// making a call. It is meant for logs at startup and for tests.
+func (p *Policy) Explain() string { return p.p.Explain() }

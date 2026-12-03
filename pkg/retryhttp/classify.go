@@ -6,32 +6,29 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tx0tx/retry/internal/failure"
+	"github.com/tx0tx/retry/pkg/retry"
 )
 
-// MaxRetryAfter caps the delay RetryAfter reports. A server asking for longer is not a transient failure a
-// caller can wait out; the retry stage stops on a hint above its own limit (30s by default), so the cap only
-// keeps the arithmetic safe.
-const MaxRetryAfter = time.Hour
+// maxRetryAfter caps the delay RetryAfter reports. A server asking for longer is not a transient failure a
+// caller can wait out; the retry stops on a hint above its own limit (30s), so the cap only keeps the
+// arithmetic safe.
+const maxRetryAfter = time.Hour
 
-// StatusError is the error an attempt reports for a response whose status says "try again later". The
+// statusError is the error an attempt reports for a response whose status says "try again later". The
 // response itself stays with the Transport, which hands it to the caller when retrying stops.
-type StatusError struct {
-	StatusCode int
-	Status     string // as in http.Response.Status, for example "503 Service Unavailable"
-	advice     failure.Advice
+type statusError struct {
+	code   int
+	status string // as in http.Response.Status, for example "503 Service Unavailable"
 }
 
 // Error implements error.
-func (e *StatusError) Error() string { return "http: " + e.Status }
-
-// RetryAdvice implements failure.Adviser, so the default classifier honors it.
-func (e *StatusError) RetryAdvice() failure.Advice { return e.advice }
+func (e *statusError) Error() string { return "http: " + e.status }
 
 // RetryAfter parses a Retry-After value per RFC 9110 section 10.2.3: a non-negative number of seconds or an
-// HTTP-date, which is measured against now. The result is never negative and never above MaxRetryAfter; a
-// date in the past is zero. A value that is neither (negative, empty, garbage) reports false, and the caller
-// should fall back to its own backoff.
+// HTTP-date, which is measured against now. The result is never negative and never above maxRetryAfter; a
+// date in the past is zero, and anything above an hour is an hour. A value that is neither (negative, empty,
+// garbage) reports false, and the caller should fall back to its own backoff. Use it to honor Retry-After in
+// an operation of your own: retry.After(err, d).
 func RetryAfter(value string, now time.Time) (time.Duration, bool) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -41,8 +38,8 @@ func RetryAfter(value string, now time.Time) (time.Duration, bool) {
 		var secs int64
 		for _, c := range value {
 			secs = secs*10 + int64(c-'0')
-			if secs > int64(MaxRetryAfter/time.Second) {
-				return MaxRetryAfter, true
+			if secs > int64(maxRetryAfter/time.Second) {
+				return maxRetryAfter, true
 			}
 		}
 		return time.Duration(secs) * time.Second, true
@@ -51,7 +48,7 @@ func RetryAfter(value string, now time.Time) (time.Duration, bool) {
 	if err != nil {
 		return 0, false
 	}
-	return min(max(t.Sub(now), 0), MaxRetryAfter), true
+	return min(max(t.Sub(now), 0), maxRetryAfter), true
 }
 
 func isDigits(s string) bool {
@@ -63,25 +60,24 @@ func isDigits(s string) bool {
 	return true
 }
 
-// StatusAdvice classifies a response by its status. 429 and 503 are Throttled, 408, 500, 502 and 504 are
-// Transient, everything else is Unknown, meaning the response is a result and not a failure. A Retry-After
-// header on a retryable status becomes Advice.After (at least, not exact). It does not look at the method;
-// the Transport does that.
-func StatusAdvice(resp *http.Response, now time.Time) failure.Advice {
-	var adv failure.Advice
+// retryableStatus returns the error for a response whose status says "try again later", or nil when the
+// response is a result and not a failure. 429 and 503 mean the server is shedding load and 408, 500, 502 and
+// 504 are transient; a Retry-After header becomes a floor on the wait. It does not look at the method; the
+// transport does that.
+func retryableStatus(resp *http.Response, now time.Time) error {
+	err := &statusError{code: resp.StatusCode, status: statusText(resp)}
+	d, hinted := RetryAfter(resp.Header.Get("Retry-After"), now)
 	switch resp.StatusCode {
 	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
-		adv.Class = failure.ClassThrottled
+		return retry.After(err, d) // marks load shedding, with the hint if there is one
 	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway,
 		http.StatusGatewayTimeout:
-		adv.Class = failure.ClassTransient
-	default:
-		return failure.Advice{}
+		if hinted {
+			return retry.After(err, d)
+		}
+		return err
 	}
-	if d, ok := RetryAfter(resp.Header.Get("Retry-After"), now); ok {
-		adv.After = d
-	}
-	return adv
+	return nil
 }
 
 // Idempotent reports whether req may be repeated safely: GET, HEAD, OPTIONS, TRACE, PUT and DELETE are
@@ -94,10 +90,6 @@ func Idempotent(req *http.Request) bool {
 		return true
 	}
 	return req.Header.Get("Idempotency-Key") != ""
-}
-
-func newStatusError(resp *http.Response, adv failure.Advice) *StatusError {
-	return &StatusError{StatusCode: resp.StatusCode, Status: statusText(resp), advice: adv}
 }
 
 func statusText(resp *http.Response) string {
