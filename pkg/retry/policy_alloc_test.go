@@ -2,7 +2,9 @@ package retry_test
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/tx0tx/retry/pkg/retry"
 )
@@ -60,5 +62,24 @@ func BenchmarkPolicyDo(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_, _ = retry.Do(ctx, okValue)
+	}
+}
+
+// A call the open breaker rejects costs no allocation, and returns the ErrOpen sentinel itself.
+func TestAnOpenBreakerRejectsWithoutAllocating(t *testing.T) {
+	ctx := context.Background()
+	trip := retry.Breaker(retry.ConsecutiveFailures(1), retry.OpenFor(time.Hour))
+	for name, p := range map[string]*retry.Policy{
+		"one attempt": retry.New(retry.Attempts(1), trip),
+		"default":     retry.New(retry.Backoff(time.Millisecond, time.Millisecond), trip),
+	} {
+		_ = p.Run(ctx, func(context.Context) error { return errors.New("boom") })
+		var err error
+		if got := testing.AllocsPerRun(200, func() { err = p.Run(ctx, ok) }); got != 0 {
+			t.Errorf("%s: a rejected call allocates %v, want 0", name, got)
+		}
+		if err != retry.ErrOpen { //nolint:errorlint // the sentinel itself is the documented result
+			t.Errorf("%s: got %v, want the ErrOpen sentinel", name, err)
+		}
 	}
 }

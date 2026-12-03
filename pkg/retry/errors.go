@@ -14,6 +14,10 @@ import (
 
 // ErrOpen is the error of a call that an open circuit breaker rejected without running the operation. It is
 // not retried: a rejection is the breaker doing its job. Match it with errors.Is.
+//
+// When the breaker rejects the first attempt, Run and Do return ErrOpen itself, not an Exhausted: no attempt
+// ran, so there is no history to report, and the rejection allocates nothing. When it rejects a later attempt,
+// the call returns an Exhausted whose last error is ErrOpen, as for any other failure.
 var ErrOpen = breaker.ErrOpen
 
 // ErrFull is the error of a call that a full bulkhead shed without running the operation. It is not retried.

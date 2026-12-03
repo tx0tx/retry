@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/tx0tx/retry/internal/backoff"
+	"github.com/tx0tx/retry/internal/breaker"
 	"github.com/tx0tx/retry/internal/budget"
 	"github.com/tx0tx/retry/internal/failure"
 	"github.com/tx0tx/retry/internal/resilience"
@@ -143,7 +144,7 @@ func (s *stage) run(ctx context.Context, a resilience.Attempt, next resilience.O
 		return next(ctx, a)
 	}
 	s.budget.Request()
-	c := call{s: s, start: time.Now()}
+	c := call{s: s, start: a.Began()}
 	defer c.stopTimer()
 	a = a.Nest()
 	for retry := 0; ; retry++ {
@@ -158,6 +159,12 @@ func (s *stage) run(ctx context.Context, a resilience.Attempt, next resilience.O
 		if err == nil {
 			s.budget.Result(true)
 			return nil
+		}
+		if retry == 0 && err == breaker.ErrOpen { //nolint:errorlint,err113 // the sentinel itself, not a wrapped one
+			// The breaker rejected the first attempt, so the operation never ran: there is no history to
+			// keep, and the caller gets the sentinel itself, which costs no allocation.
+			c.emit(ctx, a, resilience.GaveUp, 0, err)
+			return err
 		}
 		c.ex.record(err)
 		a.Prev = err
@@ -193,7 +200,7 @@ func (s *stage) plan(ctx context.Context, c *call, err error, retry int) (time.D
 	if retry+1 >= s.maxAttempts {
 		return 0, errMaxAttempts
 	}
-	elapsed := time.Since(c.start)
+	elapsed := c.since()
 	if s.maxElapsed > 0 && elapsed >= s.maxElapsed {
 		return 0, errMaxElapsed
 	}
@@ -232,7 +239,7 @@ func (s *stage) delay(adv failure.Advice, retry int, prev time.Duration) (time.D
 func (s *stage) giveUp(ctx context.Context, a resilience.Attempt, c *call, reason, cause error) error {
 	c.ex.reason = reason
 	c.ex.attempts = c.attempts
-	c.ex.elapsed = time.Since(c.start)
+	c.ex.elapsed = c.since()
 	c.ex.cause = cause
 	e := c.ex // one allocation, on the failure path only
 	if errors.Is(reason, ErrBudget) {
@@ -252,19 +259,22 @@ func contextReason(err error) error {
 // call is the per-call state; it lives on the caller's stack.
 type call struct {
 	s         *stage
-	start     time.Time
+	start     time.Duration // resilience.Mono at the start of the call
 	attempts  int
 	prevDelay time.Duration
 	timer     *time.Timer
 	ex        Exhausted
 }
 
+// since is the time elapsed since the call began.
+func (c *call) since() time.Duration { return resilience.Mono() - c.start }
+
 // emit reports an event with the time since the call began; unobserved, it does nothing, not even read the clock.
 func (c *call) emit(ctx context.Context, a resilience.Attempt, kind resilience.EventKind, delay time.Duration, err error) {
 	if !a.Observed() {
 		return
 	}
-	a.Emit(ctx, resilience.Event{Kind: kind, Stage: c.s.name, Delay: delay, Err: err, Elapsed: time.Since(c.start)})
+	a.Emit(ctx, resilience.Event{Kind: kind, Stage: c.s.name, Delay: delay, Err: err, Elapsed: c.since()})
 }
 
 // wait sleeps for d on one timer per call (created at the first wait, reset afterwards). It reports false if
