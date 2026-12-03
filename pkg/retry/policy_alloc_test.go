@@ -71,7 +71,7 @@ func TestAnOpenBreakerRejectsWithoutAllocating(t *testing.T) {
 	trip := retry.Breaker(retry.ConsecutiveFailures(1), retry.OpenFor(time.Hour))
 	for name, p := range map[string]*retry.Policy{
 		"one attempt": retry.New(retry.Attempts(1), trip),
-		"default":     retry.New(retry.Backoff(time.Millisecond, time.Millisecond), trip),
+		"default":     retry.New(retry.NoBackoff(), trip),
 	} {
 		_ = p.Run(ctx, func(context.Context) error { return errors.New("boom") })
 		var err error
@@ -81,5 +81,38 @@ func TestAnOpenBreakerRejectsWithoutAllocating(t *testing.T) {
 		if err != retry.ErrOpen { //nolint:errorlint // the sentinel itself is the documented result
 			t.Errorf("%s: got %v, want the ErrOpen sentinel", name, err)
 		}
+	}
+}
+
+// A rejection of a later attempt keeps the history: the call returns an Exhausted that wraps ErrOpen.
+func TestARejectedRetryKeepsTheHistory(t *testing.T) {
+	p := retry.New(retry.Attempts(3), retry.NoBackoff(), retry.Breaker(retry.ConsecutiveFailures(1), retry.OpenFor(time.Hour)))
+	err := p.Run(context.Background(), func(context.Context) error { return errors.New("boom") })
+	x, ok := errors.AsType[*retry.Exhausted](err)
+	if !ok {
+		t.Fatalf("got %T %v, want *Exhausted", err, err)
+	}
+	if !errors.Is(err, retry.ErrOpen) || x.Attempts() != 2 {
+		t.Errorf("got %v after %d attempts, want ErrOpen after 2", err, x.Attempts())
+	}
+}
+
+// NoBackoff retries at once.
+func TestNoBackoffRetriesWithoutWaiting(t *testing.T) {
+	p := retry.New(retry.Attempts(5), retry.NoBackoff(), retry.NoBudget())
+	calls := 0
+	start := time.Now()
+	err := p.Run(context.Background(), func(context.Context) error {
+		calls++
+		if calls < 5 {
+			return errors.New("boom")
+		}
+		return nil
+	})
+	if err != nil || calls != 5 {
+		t.Fatalf("got %v after %d calls, want success after 5", err, calls)
+	}
+	if time.Since(start) > 50*time.Millisecond {
+		t.Errorf("took %v, want no waiting", time.Since(start))
 	}
 }
