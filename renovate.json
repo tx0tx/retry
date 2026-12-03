@@ -1,0 +1,32 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "github>tx0tx/github#v2"
+  ],
+  "postUpdateOptions": [
+    "gomodTidy"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "GOLANGCI_LINT_VERSION in the Makefile",
+      "managerFilePatterns": [
+        "/^Makefile$/"
+      ],
+      "matchStrings": [
+        "GOLANGCI_LINT_VERSION\\s*\\?=\\s*(?<currentValue>v\\S+)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "golangci/golangci-lint"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "tx0tx/github is used on its floating major tag (@v2) by rule; never pin it to a digest or bump it",
+      "matchDepNames": [
+        "tx0tx/github"
+      ],
+      "enabled": false
+    }
+  ]
+}

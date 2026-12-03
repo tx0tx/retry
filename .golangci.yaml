@@ -1,0 +1,238 @@
+version: "2"
+
+run:
+  timeout: 5m
+  relative-path-mode: cfg
+  tests: true
+  modules-download-mode: readonly
+  go: "1.27"
+
+linters:
+  default: none
+  enable:
+    # Essential (standard defaults)
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+
+    # Error Handling
+    - err113
+    - errname
+    - errorlint
+    - nilerr
+    - wrapcheck
+
+    # Bugs & Correctness
+    - bodyclose
+    - copyloopvar
+    - durationcheck
+    - exhaustive
+    - makezero
+    - musttag
+    - noctx
+
+    # Performance
+    - fatcontext
+    - intrange
+    - perfsprint
+    - prealloc
+
+    # Style & Readability
+    - asciicheck
+    - bidichk
+    - canonicalheader
+    - dupword
+    - godot
+    - misspell
+    - nolintlint
+    - predeclared
+    - revive
+    - unconvert
+    - whitespace
+
+    # Complexity
+    - cyclop
+    - funlen
+    - gocognit
+    - gocyclo
+    - nestif
+
+    # Code Hygiene
+    - goconst
+    - gocritic
+    - goprintffuncname
+    - nakedret
+    - nonamedreturns
+    - reassign
+    - unparam
+    - usestdlibvars
+    - wastedassign
+
+    # Imports & Dependencies
+    - depguard
+    - gomoddirectives
+
+    # Security
+    - gosec
+
+    # Modern Go
+    - exptostd
+    - modernize
+    - usetesting
+
+    # Testing
+    - testableexamples
+    - testifylint
+    - tparallel
+
+    # Logging
+    - loggercheck
+    - sloglint
+
+  settings:
+    goconst:
+      # Generated lookup tables repeat scope names as map keys; tests repeat fixtures.
+      ignore-map-keys: true
+      ignore-tests: true
+    wrapcheck:
+      # The defaults.
+      ignore-sigs:
+        - .Errorf(
+        - errors.New(
+        - errors.Unwrap(
+        - errors.Join(
+        - .Wrap(
+        - .Wrapf(
+        - .WithMessage(
+        - .WithMessagef(
+        - .WithStack(
+    cyclop:
+      max-complexity: 20
+      package-average: 10.0
+
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+
+    exhaustive:
+      check:
+        - switch
+        - mapliteral
+
+    funlen:
+      lines: 100
+      statements: 50
+      ignore-comments: true
+
+    gocognit:
+      min-complexity: 20
+
+    gocyclo:
+      min-complexity: 15
+
+    gocritic:
+      enable-all: true
+      disabled-checks:
+        - appendAssign
+        - unnamedResult # conflicts with nonamedreturns linter
+        - hugeParam # resilience.Event is passed by value on purpose: emitting must not allocate
+
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+      settings:
+        shadow:
+          strict: true
+
+    nakedret:
+      max-func-lines: 0
+
+    nestif:
+      min-complexity: 5
+
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+    perfsprint:
+      strconcat: false
+
+    revive:
+      rules:
+        - name: unexported-return
+          disabled: true
+        - name: unused-parameter
+
+    sloglint:
+      no-global: all
+      context: scope
+
+    staticcheck:
+      checks:
+        - all
+
+    gosec:
+      excludes:
+        - G115
+    depguard:
+      rules:
+        deprecated:
+          deny:
+            - pkg: github.com/golang/protobuf
+              desc: Use google.golang.org/protobuf instead
+            - pkg: math/rand$
+              desc: Use math/rand/v2 instead
+
+    usetesting:
+      os-temp-dir: true
+
+  exclusions:
+    generated: strict
+    warn-unused: true
+    presets:
+      - std-error-handling
+      - common-false-positives
+    rules:
+      - path: _test\.go
+        linters:
+          - bodyclose
+          - dupl
+          - errcheck
+          - err113
+          - funlen
+          - goconst
+          - gosec
+          - noctx
+          - wrapcheck
+          - cyclop
+          - gocognit
+          - gocyclo
+          - maintidx
+
+formatters:
+  enable:
+    - goimports
+    - gofumpt
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/tx0tx/retry
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+  uniq-by-line: false
+
+output:
+  formats:
+    text:
+      path: stdout
+      colors: true
+  sort-order:
+    - linter
+    - severity
+    - file
+  show-stats: true

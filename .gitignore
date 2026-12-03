@@ -1,0 +1,4 @@
+/bin/
+.codemogger/
+.cachebro/
+coverage.out
