@@ -18,7 +18,7 @@ import (
 // Every scenario uses zero-delay, deterministic settings so that time does not dominate. The libraries are
 // driven the way their documentation drives them: a policy or breaker built once, a call per iteration.
 //
-// retry.Backoff refuses a zero base, so the retry benchmarks give it 1ns, whose full jitter is 0 or 1ns.
+// The retry benchmarks use retry.NoBackoff, so no delay is computed or waited.
 
 var (
 	errBoom = errors.New("boom")
@@ -41,7 +41,7 @@ func (f *flaky) call() error {
 
 func BenchmarkSuccessFirstAttempt(b *testing.B) {
 	b.Run("tx0tx", func(b *testing.B) {
-		p := retry.New(retry.Backoff(time.Nanosecond, time.Nanosecond))
+		p := retry.New(retry.NoBackoff())
 		fn := func(context.Context) error { return nil }
 		b.ReportAllocs()
 		for b.Loop() {
@@ -77,7 +77,7 @@ func BenchmarkSuccessFirstAttempt(b *testing.B) {
 
 func BenchmarkTwoFailuresThenSuccess(b *testing.B) {
 	b.Run("tx0tx", func(b *testing.B) {
-		p := retry.New(retry.Attempts(3), retry.Backoff(time.Nanosecond, time.Nanosecond), retry.NoBudget())
+		p := retry.New(retry.Attempts(3), retry.NoBackoff(), retry.NoBudget())
 		f := &flaky{fails: 2}
 		fn := func(context.Context) error { return f.call() }
 		b.ReportAllocs()
