@@ -4,9 +4,10 @@ toolchain go1.27.4
 
 use (
 	.
-	./pkg/retryotel
+	./bench
 	./pkg/retryconnect
 	./pkg/retrygrpc
+	./pkg/retryotel
 )
 
 replace github.com/tx0tx/retry v0.5.0 => ./
