@@ -1,0 +1,4 @@
+# Runner labels actionlint does not know. Ubicloud provides these.
+self-hosted-runner:
+  labels:
+    - ubicloud-standard-2
