@@ -1,6 +1,11 @@
 # retry
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/tx0tx/retry.svg)](https://pkg.go.dev/github.com/tx0tx/retry/pkg/retry)
 [![ci](https://github.com/tx0tx/retry/actions/workflows/ci.yml/badge.svg)](https://github.com/tx0tx/retry/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/tx0tx/retry?filter=v*&sort=semver)](https://github.com/tx0tx/retry/releases)
+[![go](https://img.shields.io/github/go-mod/go-version/tx0tx/retry)](go.mod)
+[![license](https://img.shields.io/github/license/tx0tx/retry)](LICENSE)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/tx0tx/retry/badge)](https://scorecard.dev/viewer/?uri=github.com/tx0tx/retry)
 
 Retries for Go that do not make an outage worse: backoff with jitter, a retry budget, and optional circuit
 breaking, bulkheads and hedging, behind one small API. The core module imports only the standard library and
