@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/tx0tx/retry/compare/v0.5.0...v0.5.1) (2026-12-04)
+
+
+### Documentation
+
+* add the standard badge row ([7166e8e](https://github.com/tx0tx/retry/commit/7166e8e2d237fe35b595712a322e393d5fe0471a))
+
 ## 0.5.0 (2026-12-04)
 
 
