@@ -30,6 +30,6 @@ jobs:
       # Every module starts at 0.5.0.
       config-overrides: '{"include-component-in-tag":false,"initial-version":"0.5.0","packages":{".":{"exclude-paths":["bench","pkg/retrygrpc","pkg/retryconnect","pkg/retryotel"]},"pkg/retrygrpc":{"component":"pkg/retrygrpc","include-component-in-tag":true,"tag-separator":"/"},"pkg/retryconnect":{"component":"pkg/retryconnect","include-component-in-tag":true,"tag-separator":"/"},"pkg/retryotel":{"component":"pkg/retryotel","include-component-in-tag":true,"tag-separator":"/"}}}'
       check-commits: false # ci.yml's commits job checks them
-      app-client-id: ${{ vars.ORG_RELEASE_PLEASE_CLIENT_ID }}
+      app-client-id: ${{ vars.APP_CLIENT_ID }}
     secrets:
-      app-private-key: ${{ secrets.ORG_RELEASE_PLEASE_PRIVATE_KEY }}
+      app-private-key: ${{ secrets.APP_PRIVATE_KEY }}
