@@ -29,16 +29,17 @@ const (
 
 // config is what the options fill in; zero fields mean the defaults.
 type config struct {
-	name       string
-	attempts   int
-	backoff    backoff.Backoff
-	classifier failure.Classifier
-	budget     budget.Budget
-	ratio      float64 // the budget ratio; also sizes the private budget of a hedge
-	maxElapsed time.Duration
-	maxHinted  time.Duration
-	nested     nested
-	timeout    time.Duration
+	name        string
+	attempts    int
+	backoff     backoff.Backoff
+	classifier  failure.Classifier
+	budget      budget.Budget
+	ratio       float64 // the budget ratio; also sizes the private budget of a hedge
+	maxElapsed  time.Duration
+	maxHinted   time.Duration
+	nested      nested
+	timeout     time.Duration
+	stableAfter time.Duration // Forever only
 
 	breaker   *breakerConfig
 	bulkhead  *bulkheadConfig

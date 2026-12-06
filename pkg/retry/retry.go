@@ -50,6 +50,9 @@ func build(opts []Option) (*Policy, error) {
 		}
 		o(&c)
 	}
+	if c.err == nil && c.stableAfter != 0 {
+		c.failf("retry.StableAfter applies only to Forever")
+	}
 	if c.err != nil {
 		return nil, c.err
 	}
