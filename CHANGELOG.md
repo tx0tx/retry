@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.2](https://github.com/tx0tx/retry/compare/v0.5.1...v0.5.2) (2026-12-06)
+
+
+### Features
+
+* **retry:** add Forever for loops that must keep running ([211868d](https://github.com/tx0tx/retry/commit/211868dc57614ae8eee02be4430a49b10220bee8))
+
 ## [0.5.1](https://github.com/tx0tx/retry/compare/v0.5.0...v0.5.1) (2026-12-04)
 
 
