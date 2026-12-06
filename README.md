@@ -159,6 +159,21 @@ resp, err := retry.DoWith(ctx, api, func(ctx context.Context) (*http.Response, e
 
 The wait is the larger of the backoff and `d`. A server asking for more than 30 seconds stops the retry.
 
+### Keeping a connection alive
+
+For work that must come back after every failure for the life of the process, use `Forever`: it has no
+attempt limit, and a run that lasted `StableAfter` resets the backoff.
+
+```go
+err := retry.Forever(ctx, consumer.Run,
+	retry.Backoff(time.Second, time.Minute),
+	retry.StableAfter(time.Minute),
+)
+```
+
+It returns when `fn` returns nil, when `fn` returns an error marked `Permanent`, or when `ctx` ends. A hint
+from `After` is honored in full, with no 30-second limit.
+
 ### Logging and OpenTelemetry
 
 ```go
